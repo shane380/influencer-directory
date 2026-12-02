@@ -919,6 +919,9 @@ const CSS = `
 .cd-ad-thumb-fallback-name { font-family: 'Playfair Display', serif; font-size: 15px; color: #fff; line-height: 1.3; }
 `
 
+// Monthly wardrobe allowance: one outfit of up to this many pieces.
+const MAX_ALLOWANCE_PIECES = 3
+
 const TABS = ['ads', 'leaderboard', 'campaigns', 'wardrobe', 'submit', 'settings']
 const TAB_LABELS = { wardrobe: 'Wardrobe & Orders', ads: 'Stats', leaderboard: 'Community', campaigns: 'Campaigns', submit: 'Submit Content', settings: 'Account Info' }
 const TAB_LABELS_SHORT = { wardrobe: 'Wardrobe', ads: 'Ads', leaderboard: 'Community', campaigns: 'Campaigns', submit: 'Submit Content', settings: 'Payment' }
@@ -949,6 +952,7 @@ export default function CreatorDashboard() {
   const [browseProducts, setBrowseProducts] = useState([])
   const [browseLoaded, setBrowseLoaded] = useState(false)
   const [cart, setCart] = useState([])
+  const [requestError, setRequestError] = useState('')
   const [requestSubmitting, setRequestSubmitting] = useState(false)
   const [requestSuccess, setRequestSuccess] = useState(false)
   const [pastRequests, setPastRequests] = useState([])
@@ -1354,8 +1358,18 @@ export default function CreatorDashboard() {
     return null
   }
 
+  // Monthly allowance: one outfit (up to MAX_ALLOWANCE_PIECES pieces) per
+  // calendar month (UTC, matching the DB trigger). Only this month's requests
+  // count, so a skipped month is simply gone — nothing carries forward. A
+  // rejected request frees the month up again.
+  function getThisMonthRequest() {
+    const monthKey = new Date().toISOString().slice(0, 7)
+    return pastRequests.find(r => r.status !== 'rejected' && (r.created_at || '').slice(0, 7) === monthKey) || null
+  }
+
   function addToCart(product, variant) {
     if (cart.find(c => c.shopify_variant_id === variant.variant_id)) return
+    if (cart.length >= MAX_ALLOWANCE_PIECES) return
     setCart(prev => [...prev, {
       shopify_variant_id: variant.variant_id,
       product_title: product.title,
@@ -1387,7 +1401,22 @@ export default function CreatorDashboard() {
 
   async function submitRequest() {
     if (!cart.length || !creator) return
+    if (cart.length > MAX_ALLOWANCE_PIECES) return
+    setRequestError('')
     setRequestSubmitting(true)
+
+    // Re-check against the server so a stale tab (or a second device) can't
+    // slip a second request into the same month.
+    const { data: latest } = await supabase.from('creator_sample_requests').select('*').eq('creator_id', creator.id).order('created_at', { ascending: false })
+    if (latest) {
+      setPastRequests(latest)
+      const monthKey = new Date().toISOString().slice(0, 7)
+      if (latest.some(r => r.status !== 'rejected' && (r.created_at || '').slice(0, 7) === monthKey)) {
+        setCart([])
+        setRequestSubmitting(false)
+        return
+      }
+    }
 
     // Create individual campaign + assignment for this allowance request
     const now = new Date()
@@ -1452,9 +1481,12 @@ export default function CreatorDashboard() {
         setSearchQuery('')
         const { data } = await supabase.from('creator_sample_requests').select('*').eq('creator_id', creator.id).order('created_at', { ascending: false })
         setPastRequests(data || [])
+      } else {
+        setRequestError('We couldn\u2019t submit your request. Please refresh and try again.')
       }
     } catch (err) {
       console.error('Submit request error:', err)
+      setRequestError('We couldn\u2019t submit your request. Please refresh and try again.')
     }
     setRequestSubmitting(false)
   }
@@ -1941,10 +1973,42 @@ export default function CreatorDashboard() {
         <div style={{ textAlign: 'center', padding: '32px 0' }}>
           <div style={{ fontFamily: "'Playfair Display', serif", fontSize: mobile ? 20 : 22, fontWeight: 300, fontStyle: 'italic', color: '#111', marginBottom: 8 }}>Request sent.</div>
           <div style={{ fontSize: 12, color: '#aaa', marginBottom: 16 }}>We&apos;ll confirm your selections shortly.</div>
-          <button className={mobile ? 'cd-m-submit' : 'cd-submit'} style={{ width: 'auto', padding: '10px 24px' }} onClick={() => setRequestSuccess(false)}>Request More</button>
         </div>
       )
     }
+
+    const pastRequestsBlock = pastRequests.length > 0 && (
+      <div style={{ marginTop: 20 }}>
+        <div className="cd-cart-label">Past Requests</div>
+        {pastRequests.map(req => (
+          <div key={req.id} className="cd-past-item">
+            <div>
+              {(req.selections || []).map((sel, i) => (
+                <div key={i} className="cd-past-text">{sel.product_title}{sel.variant_title && ` — ${sel.variant_title}`}</div>
+              ))}
+              <div className="cd-past-label">{new Date(req.created_at).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' })}</div>
+            </div>
+            <span className={`cd-badge${req.status === 'pending' ? ' cd-badge-pending' : ''}`}>{req.status}</span>
+          </div>
+        ))}
+      </div>
+    )
+
+    if (getThisMonthRequest()) {
+      const nextMonth = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 1))
+        .toLocaleString('en', { month: 'long', timeZone: 'UTC' })
+      return (
+        <>
+          <div style={{ textAlign: 'center', padding: '28px 0 12px' }}>
+            <div style={{ fontFamily: "'Playfair Display', serif", fontSize: mobile ? 20 : 22, fontWeight: 300, fontStyle: 'italic', color: '#111', marginBottom: 8 }}>This month&apos;s outfit is requested.</div>
+            <div style={{ fontSize: 12, color: '#aaa' }}>Your allowance is one outfit a month. You can request your next one in {nextMonth}.</div>
+          </div>
+          {pastRequestsBlock}
+        </>
+      )
+    }
+
+    const cartFull = cart.length >= MAX_ALLOWANCE_PIECES
 
     const prefix = mobile ? 'cd-m-' : 'cd-'
     // Auto-load products on first render
@@ -1962,6 +2026,9 @@ export default function CreatorDashboard() {
 
     return (
       <>
+        <div style={{ fontSize: 12, color: '#888', lineHeight: 1.5, marginBottom: mobile ? 12 : 16 }}>
+          Your monthly allowance is one outfit — up to {MAX_ALLOWANCE_PIECES} pieces, sent as a single request. Unused allowances don&apos;t carry over to the next month.
+        </div>
         <div className={`${prefix}search`}>
           <input
             className={`${prefix}search-input`}
@@ -2007,13 +2074,14 @@ export default function CreatorDashboard() {
         {cart.length > 0 && (
           <div className="cd-cart">
             <div className="cd-cart-left">
-              <div className="cd-cart-label">Your Request — {cart.length} {cart.length === 1 ? 'item' : 'items'}</div>
+              <div className="cd-cart-label">Your Outfit — {cart.length} of {MAX_ALLOWANCE_PIECES} pieces</div>
               {cart.map(item => (
                 <div key={item.shopify_variant_id} className="cd-cart-item">
                   <span>{item.product_title}{item.variant_title && ` — ${item.variant_title}`}</span>
                   <button className="cd-cart-remove" onClick={() => removeFromCart(item.shopify_variant_id)}>Remove</button>
                 </div>
               ))}
+              {requestError && <div style={{ fontSize: 11, color: '#c0392b', marginTop: 8 }}>{requestError}</div>}
             </div>
             <button className="cd-cart-submit" onClick={submitRequest} disabled={requestSubmitting}>
               {requestSubmitting ? 'Submitting…' : 'Submit Request →'}
@@ -2064,9 +2132,10 @@ export default function CreatorDashboard() {
                     {sizePrompts[product.product_id] && <div className="cd-size-prompt">Select a size</div>}
                     <div
                       className={`${mobile ? 'cd-m-product-cta' : 'cd-product-cta'}${inCart || anyInCart ? ' added' : ''}`}
-                      onClick={() => !inCart && !anyInCart && handleAddToCart(product)}
+                      style={cartFull && !inCart && !anyInCart ? { opacity: 0.35, cursor: 'not-allowed' } : undefined}
+                      onClick={() => !inCart && !anyInCart && !cartFull && handleAddToCart(product)}
                     >
-                      {inCart || anyInCart ? '✓ Added' : 'Add'}
+                      {inCart || anyInCart ? '✓ Added' : cartFull ? 'Outfit full' : 'Add'}
                     </div>
                   </div>
                 </div>
@@ -2075,22 +2144,7 @@ export default function CreatorDashboard() {
           </div>
         )}
 
-        {pastRequests.length > 0 && (
-          <div style={{ marginTop: 20 }}>
-            <div className="cd-cart-label">Past Requests</div>
-            {pastRequests.map(req => (
-              <div key={req.id} className="cd-past-item">
-                <div>
-                  {(req.selections || []).map((sel, i) => (
-                    <div key={i} className="cd-past-text">{sel.product_title}{sel.variant_title && ` — ${sel.variant_title}`}</div>
-                  ))}
-                  <div className="cd-past-label">{new Date(req.created_at).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' })}</div>
-                </div>
-                <span className={`cd-badge${req.status === 'pending' ? ' cd-badge-pending' : ''}`}>{req.status}</span>
-              </div>
-            ))}
-          </div>
-        )}
+        {pastRequestsBlock}
       </>
     )
   }
