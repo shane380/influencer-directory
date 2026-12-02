@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { getCountries } from '@/lib/countries'
 import { formatGiftEventTime, giftPreviewDraftKey } from '@/lib/gift'
+import { provinceOptions, matchProvinceCode } from '@/lib/shopify-address'
 
 // Public gift selection page — opened from an Instagram DM or email, usually
 // inside the IG in-app browser. No login, no storage APIs; all state lives in
@@ -362,7 +363,10 @@ export default function GiftPageClient({ token, generic = false, preview = false
     const eventMode = Boolean(data?.campaign?.event_mode)
     if ((f.phone.match(/\d/g) || []).length < 7) return setSubmitError(eventMode ? 'Please enter a valid phone number so we can reach you on the day.' : 'Please enter a valid phone number — the carrier needs it for delivery.')
     if (!f.address1.trim() || !f.city.trim() || !f.zip.trim() || !f.country_code) return setSubmitError(eventMode ? 'Please complete your address.' : 'Please complete your shipping address.')
-    if (['US', 'CA'].includes(f.country_code) && !f.province.trim()) return setSubmitError('Please enter your state / province.')
+    // Countries with a state dropdown send the picked code, never stale free text.
+    const regions = provinceOptions(f.country_code)
+    const province = regions ? matchProvinceCode(f.province, f.zip, f.country_code) : f.province
+    if (regions && !province) return setSubmitError(`Please select your ${regions.label.toLowerCase()}.`)
     setSubmitting(true)
     try {
       const res = await fetch(`${apiBase}/${encodeURIComponent(token)}/submit`, {
@@ -374,7 +378,7 @@ export default function GiftPageClient({ token, generic = false, preview = false
           shipping: {
             name: f.name, email: f.email, phone: f.phone,
             address1: f.address1, address2: f.address2, city: f.city,
-            province: f.province, zip: f.zip, country_code: f.country_code,
+            province, zip: f.zip, country_code: f.country_code,
           },
         }),
       })
@@ -750,20 +754,35 @@ export default function GiftPageClient({ token, generic = false, preview = false
               {generic && field('Instagram handle (optional)', 'instagram_handle', { autoComplete: 'off', placeholder: '@yourhandle' })}
               {field('Address', 'address1', { required: true, autoComplete: 'address-line1' })}
               {field('Apt / unit (optional)', 'address2', { autoComplete: 'address-line2' })}
+              <div className="gf-field">
+                <label className="gf-label">Country *</label>
+                <select className="gf-select" value={form.country_code} autoComplete="country" onChange={e => setForm(prev => ({ ...prev, country_code: e.target.value }))}>
+                  <option value="">Select…</option>
+                  {getCountries().map(cc => <option key={cc.code} value={cc.code}>{cc.name}</option>)}
+                </select>
+              </div>
               <div className="gf-row2">
                 {field('City', 'city', { required: true, autoComplete: 'address-level2' })}
-                {field(['US', 'CA'].includes(form.country_code) ? 'State / Province' : 'Region', 'province', { required: ['US', 'CA'].includes(form.country_code), autoComplete: 'address-level1' })}
+                {(() => {
+                  const regions = provinceOptions(form.country_code)
+                  if (!regions) return field('Region', 'province', { autoComplete: 'address-level1' })
+                  return (
+                    <div className="gf-field">
+                      <label className="gf-label">{regions.label} *</label>
+                      <select
+                        className="gf-select"
+                        value={matchProvinceCode(form.province, form.zip, form.country_code)}
+                        autoComplete="address-level1"
+                        onChange={e => setForm(prev => ({ ...prev, province: e.target.value }))}
+                      >
+                        <option value="">Select…</option>
+                        {regions.options.map(o => <option key={o.code} value={o.code}>{o.name}</option>)}
+                      </select>
+                    </div>
+                  )
+                })()}
               </div>
-              <div className="gf-row2">
-                {field('Postal / ZIP', 'zip', { required: true, autoComplete: 'postal-code' })}
-                <div className="gf-field">
-                  <label className="gf-label">Country *</label>
-                  <select className="gf-select" value={form.country_code} onChange={e => setForm(prev => ({ ...prev, country_code: e.target.value }))}>
-                    <option value="">Select…</option>
-                    {getCountries().map(cc => <option key={cc.code} value={cc.code}>{cc.name}</option>)}
-                  </select>
-                </div>
-              </div>
+              {field('Postal / ZIP', 'zip', { required: true, autoComplete: 'postal-code' })}
               {submitError && <div className="gf-error">{submitError}</div>}
               <button className="gf-btn" style={{ marginTop: 10 }} disabled={submitting} onClick={submit}>
                 {submitting ? 'Sending…' : 'Confirm My Picks'}
