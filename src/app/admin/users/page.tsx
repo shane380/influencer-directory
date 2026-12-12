@@ -27,6 +27,7 @@ interface EnrichedProfile {
   is_manager: boolean;
   created_at: string;
   last_sign_in: string | null;
+  suspended: boolean;
 }
 
 interface EnrichedCreator {
@@ -53,6 +54,9 @@ export default function AdminUsersPage() {
   const [deleting, setDeleting] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<{ userId: string; type: "profile" | "creator"; name: string } | null>(null);
   const [updatingRole, setUpdatingRole] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [suspending, setSuspending] = useState<string | null>(null);
+  const [suspendError, setSuspendError] = useState<string | null>(null);
 
   const supabase = createClient();
   const router = useRouter();
@@ -106,14 +110,25 @@ export default function AdminUsersPage() {
 
   const handleDelete = async (userId: string, type: "profile" | "creator") => {
     setDeleting(userId);
+    setDeleteError(null);
     try {
-      await fetch("/api/admin/users", {
+      const res = await fetch("/api/admin/users", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ userId, type }),
       });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setDeleteError(data?.error || "Could not remove this user.");
+        setDeleting(null);
+        return;
+      }
       fetchData();
-    } catch {}
+    } catch {
+      setDeleteError("Could not remove this user.");
+      setDeleting(null);
+      return;
+    }
     setDeleting(null);
     setDeleteConfirm(null);
   };
@@ -129,6 +144,27 @@ export default function AdminUsersPage() {
       fetchData();
     } catch {}
     setUpdatingRole(null);
+  };
+
+  const handleSuspend = async (userId: string, suspend: boolean) => {
+    setSuspending(userId);
+    setSuspendError(null);
+    try {
+      const res = await fetch("/api/admin/users", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId, action: suspend ? "suspend" : "reactivate" }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setSuspendError(data?.error || "Could not update this user.");
+      } else {
+        fetchData();
+      }
+    } catch {
+      setSuspendError("Could not update this user.");
+    }
+    setSuspending(null);
   };
 
   const formatDate = (d: string | null) => {
@@ -206,6 +242,7 @@ export default function AdminUsersPage() {
         <div className="bg-white rounded-lg border">
           <div className="p-6 border-b">
             <h2 className="text-lg font-medium text-gray-900">Team ({profiles.length})</h2>
+            {suspendError && <p className="text-sm text-red-600 mt-2">{suspendError}</p>}
           </div>
           <Table>
             <TableHeader>
@@ -219,7 +256,7 @@ export default function AdminUsersPage() {
             </TableHeader>
             <TableBody>
               {profiles.map((user) => (
-                <TableRow key={user.id}>
+                <TableRow key={user.id} className={user.suspended ? "opacity-60" : undefined}>
                   <TableCell>
                     <div className="flex items-center gap-3">
                       {user.profile_photo_url ? (
@@ -234,7 +271,11 @@ export default function AdminUsersPage() {
                   </TableCell>
                   <TableCell className="text-gray-600">{user.email}</TableCell>
                   <TableCell>
-                    {user.is_admin ? (
+                    {user.suspended ? (
+                      <span className="inline-flex items-center text-sm text-red-700 bg-red-50 px-2 py-1 rounded">
+                        Suspended
+                      </span>
+                    ) : user.is_admin ? (
                       <span className="inline-flex items-center gap-1 text-sm text-purple-700 bg-purple-50 px-2 py-1 rounded">
                         <Shield className="h-3 w-3" />Admin
                       </span>
@@ -254,13 +295,22 @@ export default function AdminUsersPage() {
                   <TableCell className="text-gray-500 text-sm">{formatDate(user.last_sign_in)}</TableCell>
                   <TableCell>
                     {!user.is_admin && (
-                      <button
-                        onClick={() => setDeleteConfirm({ userId: user.id, type: "profile", name: user.display_name || user.email })}
-                        disabled={deleting === user.id}
-                        className="text-gray-400 hover:text-red-500 transition-colors p-1"
-                      >
-                        {deleting === user.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-                      </button>
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          onClick={() => handleSuspend(user.id, !user.suspended)}
+                          disabled={suspending === user.id}
+                          className="text-xs border border-gray-200 rounded px-2 py-1 text-gray-600 hover:bg-gray-50 transition-colors whitespace-nowrap"
+                        >
+                          {suspending === user.id ? "Saving..." : user.suspended ? "Reactivate" : "Suspend"}
+                        </button>
+                        <button
+                          onClick={() => setDeleteConfirm({ userId: user.id, type: "profile", name: user.display_name || user.email })}
+                          disabled={deleting === user.id}
+                          className="text-gray-400 hover:text-red-500 transition-colors p-1"
+                        >
+                          {deleting === user.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                        </button>
+                      </div>
                     )}
                   </TableCell>
                 </TableRow>
@@ -335,9 +385,12 @@ export default function AdminUsersPage() {
             <p className="text-sm text-gray-600 mb-4">
               Remove <strong>{deleteConfirm.name}</strong>? This cannot be undone.
             </p>
+            {deleteError && (
+              <p className="text-sm text-red-600 mb-4">{deleteError}</p>
+            )}
             <div className="flex justify-end gap-3">
               <button
-                onClick={() => setDeleteConfirm(null)}
+                onClick={() => { setDeleteConfirm(null); setDeleteError(null); }}
                 disabled={!!deleting}
                 className="px-4 py-2 text-sm border rounded-md text-gray-700 hover:bg-gray-50 transition-colors"
               >
