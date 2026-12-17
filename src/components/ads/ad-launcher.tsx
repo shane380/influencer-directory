@@ -43,6 +43,8 @@ import { formatTime, newClipId, outputDuration } from "@/lib/video-edit";
 import { NewAdsetDialog } from "./new-adset-dialog";
 import { CollectionBar, TemplateActions, useTemplateLibrary } from "./copy-templates";
 import { PartnerPicker } from "./partner-picker";
+import { CreatorApproval } from "./creator-approval";
+import type { ShareAsset, ShareItem, ShareItemInput } from "@/lib/ad-share";
 import { ProductPicker, productRefKey, productRefLabel } from "./product-picker";
 import {
   AlertTriangle,
@@ -229,6 +231,24 @@ function adThumb(ad: AdState): string | null {
     return ad.feed.kind === "image" ? ad.feed.previewUrl : ad.feed.thumbUrl || ad.feed.previewUrl;
   }
   return ad.cards[0]?.slot.previewUrl || null;
+}
+
+/**
+ * Stable identity of an ad's media (survives a refresh, unlike localId) —
+ * how a creator's reply on a shared batch is matched back to its ad.
+ */
+function adMediaKey(ad: AdState): string | null {
+  if (ad.format === "post") return ad.igPost ? `post:${ad.igPost.id}` : null;
+  if (ad.format === "carousel") return ad.cards[0]?.slot.r2Url || null;
+  return ad.feed?.r2Url || ad.vertical?.r2Url || null;
+}
+
+/** True when the ad has media a creator could be shown. */
+function isShareable(ad: AdState): boolean {
+  if (ad.phase === "done" || !adMediaKey(ad)) return false;
+  if (ad.format === "carousel") return !ad.cards.some((c) => c.slot.uploading);
+  if (ad.format === "single") return !ad.feed?.uploading && !ad.vertical?.uploading;
+  return true;
 }
 
 /** Order-independent identity of a product selection, to spot ads tagged alike. */
@@ -1622,6 +1642,103 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
     [presets]
   );
 
+  /**
+   * Snapshot the batch for a creator-approval link. Edited videos are rendered
+   * first (and cached on the slot, so publishing later reuses the render) —
+   * the creator sees exactly what would ship.
+   */
+  const buildShareItems = useCallback(
+    async (onStatus: (msg: string) => void): Promise<ShareItemInput[]> => {
+      const items: ShareItemInput[] = [];
+      const list = adsRef.current.filter(isShareable);
+      for (const [i, ad] of list.entries()) {
+        const assets: ShareAsset[] = [];
+        if (ad.format === "post") {
+          const post = ad.igPost!;
+          assets.push({
+            role: "feed",
+            kind: post.mediaType === "VIDEO" ? "video" : "image",
+            fileUrl: post.mediaUrl || post.thumbnailUrl || "",
+            thumbnailUrl: post.thumbnailUrl || null,
+          });
+        } else if (ad.format === "carousel") {
+          ad.cards.forEach((c, order) => {
+            if (!c.slot.r2Url) return;
+            assets.push({
+              role: "card",
+              kind: c.slot.kind,
+              fileUrl: c.slot.r2Url,
+              thumbnailUrl: c.slot.thumbUrl,
+              order,
+              cardHeadline: c.headline.trim() || null,
+              verticalFileUrl: c.vertical?.r2Url || null,
+              verticalThumbnailUrl: c.vertical?.thumbUrl || null,
+            });
+          });
+        } else {
+          for (const role of ["feed", "vertical"] as const) {
+            const slot = ad[role];
+            if (!slot?.r2Url) continue;
+            let fileUrl = slot.r2Url;
+            let thumbnailUrl = slot.thumbUrl;
+            if (needsRender(slot)) {
+              const label = `Rendering video ${i + 1} of ${list.length}…`;
+              onStatus(label);
+              const out = await burnIn(ad.localId, role, slot, (p) =>
+                onStatus(`${label} ${Math.round(p * 100)}%`)
+              );
+              fileUrl = out.url;
+              thumbnailUrl = out.thumbUrl || slot.thumbUrl;
+            }
+            assets.push({ role, kind: slot.kind, fileUrl, thumbnailUrl });
+          }
+        }
+        const whitelisted = ad.partnership && ad.format !== "post";
+        items.push({
+          mediaKey: adMediaKey(ad)!,
+          adName: ad.adName,
+          partnership: whitelisted,
+          sponsorLabel: whitelisted ? ad.sponsorLabel.trim() || null : null,
+          format: ad.format,
+          assets,
+          copy: {
+            primaryText: ad.copy.primaryText,
+            headline: ad.copy.headline,
+            description: ad.copy.description,
+            cta: ad.copy.cta,
+          },
+        });
+      }
+      return items;
+    },
+    [burnIn]
+  );
+
+  /**
+   * The unpublished batch ads that shared items refer to. Matched on media;
+   * when several ads reuse the same media, the ad name has to match too, so a
+   * reply never removes the wrong variant.
+   */
+  const adsForShareItems = useCallback(
+    (items: ShareItem[]): Set<string> => {
+      const found = new Set<string>();
+      for (const item of items) {
+        const sameMedia = ads.filter(
+          (a) => a.phase !== "done" && adMediaKey(a) === item.mediaKey
+        );
+        const hits =
+          sameMedia.length > 1 ? sameMedia.filter((a) => a.adName === item.adName) : sameMedia;
+        hits.forEach((a) => found.add(a.localId));
+      }
+      return found;
+    },
+    [ads]
+  );
+
+  const shareableCount = ads.filter(isShareable).length;
+  const shareDefaultTitle =
+    ads.find((a) => a.partnership && a.sponsorLabel.trim())?.sponsorLabel.trim() || "";
+
   const readyCount = ads.filter((a) => !validateAd(a) && a.phase !== "done").length;
   const allDone = ads.length > 0 && ads.every((a) => a.phase === "done");
   const ctaLabel = useMemo(
@@ -2695,6 +2812,25 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
                   : "Live preview · feed and stories/reels"}
               </p>
             </div>
+
+            {/* Creator approval — share the batch before it goes to Meta */}
+            <CreatorApproval
+              shareableCount={shareableCount}
+              defaultTitle={shareDefaultTitle}
+              brandName={defaults?.pageName || null}
+              disabled={publishing}
+              buildItems={buildShareItems}
+              matchCount={(items) => adsForShareItems(items).size}
+              onRemove={(items) => {
+                const drop = adsForShareItems(items);
+                if (!drop.size) return;
+                setAds((prev) => {
+                  const next = prev.filter((a) => !drop.has(a.localId));
+                  return next.length ? next : [newAd(defaults)];
+                });
+                if (selectedId && drop.has(selectedId)) setSelectedId(null);
+              }}
+            />
 
             {/* Publish — under the preview */}
             <div className="bg-white border border-gray-200 rounded-lg p-4">
