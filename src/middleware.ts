@@ -61,6 +61,10 @@ export async function middleware(request: NextRequest) {
     pathname.startsWith('/gift/') ||
     pathname.startsWith('/api/gift/t/') ||
     pathname.startsWith('/api/gift/g/') ||
+    // Creator ad-approval links, looked up by an unguessable token. Trailing
+    // slashes keep these from matching any other /ad-review* or /api/ad-review* path.
+    pathname.startsWith('/ad-review/') ||
+    pathname.startsWith('/api/ad-review/') ||
     pathname.startsWith('/terms') ||
     pathname.startsWith('/api/creators/signup') ||
     pathname.startsWith('/creator/login') ||
