@@ -132,6 +132,25 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
   const canSubmit =
     loaded && !!adsetId && eligible.length > 0 && !running && !finished && (!single || name.trim().length > 0);
 
+  // Why the button is greyed out, said right beside it — otherwise a click
+  // that does nothing looks the same as a click that worked.
+  const hint =
+    !loaded || running || finished
+      ? null
+      : !campaignId
+        ? "Pick a campaign first."
+        : !adsetId
+          ? "Pick an ad set first."
+          : eligible.length === 0
+            ? freshCandidates.length > 0 && !includeFresh
+              ? `Nothing sent yet — tick the box above to copy ${single ? "it" : "them"} as ${
+                  single ? "a fresh ad" : "fresh ads"
+                }.`
+              : `${single ? "This ad" : "None of these ads"} can't go into that ad set.`
+            : single && !name.trim()
+              ? "Give the ad a name."
+              : null;
+
   async function submit() {
     if (!canSubmit) return;
     setRunning(true);
@@ -312,17 +331,39 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
               </label>
             )}
 
-            {finished ? (
-              <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-3 text-[13px] text-emerald-800">
-                <p className="font-medium">
-                  {doneCount} new ad{doneCount === 1 ? "" : "s"} created {status === "ACTIVE" ? "and live" : "(paused)"} in{" "}
-                  {campaign?.name || "the campaign"}
-                  {failedCount > 0 ? ` · ${failedCount} failed` : ""}.
-                </p>
-                <p className="text-[12px] text-emerald-700 mt-0.5">
-                  They show here once the next Meta sync runs. Check the comment count on a new ad the first time
-                  you use this.
-                </p>
+            {finished && doneCount === 0 ? (
+              <div className="flex items-start gap-2.5 bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-[13px] text-red-800">
+                <XCircle className="h-5 w-5 flex-shrink-0 mt-px" />
+                <div className="min-w-0">
+                  <p className="font-semibold">Didn&rsquo;t work — no new ad was created.</p>
+                  <ul className="text-[12px] text-red-700 mt-0.5 space-y-0.5">
+                    {Array.from(
+                      new Set(
+                        Object.values(runs).flatMap((r) =>
+                          r.phase === "failed" ? [r.error] : r.phase === "skipped" ? [r.reason] : []
+                        )
+                      )
+                    ).map((reason) => (
+                      <li key={reason} className="break-words">{reason}</li>
+                    ))}
+                  </ul>
+                  <p className="text-[12px] text-red-700 mt-1">Nothing changed on Meta. Close this and try again.</p>
+                </div>
+              </div>
+            ) : finished ? (
+              <div className="flex items-start gap-2.5 bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-3 text-[13px] text-emerald-800">
+                <CheckCircle2 className="h-5 w-5 flex-shrink-0 mt-px" />
+                <div className="min-w-0">
+                  <p className="font-semibold">
+                    Done — {doneCount} new ad{doneCount === 1 ? "" : "s"} created{" "}
+                    {status === "ACTIVE" ? "and live" : "(paused)"} in {campaign?.name || "the campaign"}
+                    {failedCount > 0 ? ` · ${failedCount} failed` : ""}.
+                  </p>
+                  <p className="text-[12px] text-emerald-700 mt-0.5">
+                    The original{doneCount === 1 ? " is" : "s are"} now marked &ldquo;Scaled&rdquo; on this page. The
+                    new ad{doneCount === 1 ? "" : "s"} show here once the next Meta sync runs.
+                  </p>
+                </div>
               </div>
             ) : (
               <>
@@ -410,7 +451,8 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
           </div>
         )}
 
-        <div className="flex justify-end gap-2 mt-5">
+        <div className="flex items-center justify-end gap-2 mt-5">
+          {hint && <p className="flex-1 text-[12px] text-amber-700">{hint}</p>}
           <button
             onClick={onClose}
             disabled={running}
