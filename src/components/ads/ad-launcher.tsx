@@ -168,6 +168,18 @@ const PRESETS_KEY = "adsLauncher.presets.v1";
 // v2: v1 drafts could contain already-published ads (saved before the
 // done-ads exclusion existed), so they're deliberately abandoned.
 const DRAFT_KEY = "adsLauncher.draft.v2";
+// Batches set aside (e.g. while a creator reviews them) so a new one can be
+// started. Same browser-local storage as the autosaved draft.
+const PARKED_KEY = "adsLauncher.parked.v1";
+
+interface ParkedBatch {
+  id: string;
+  name: string;
+  savedAt: string;
+  campaignId: string;
+  adsetId: string;
+  ads: any[];
+}
 
 const emptyCopy = (defaults?: LauncherDefaults | null): AdCopy => ({
   primaryText: "",
@@ -407,6 +419,157 @@ function adStateFromDraft(draft: AdDraft): AdState {
   };
 }
 
+/** Rebuild launcher ads from their saved (autosave / parked batch) form. */
+function restoreAds(savedAds: any): AdState[] {
+  return (Array.isArray(savedAds) ? savedAds : []).map((a: any) => ({
+    ...newAd(null),
+    adName: a.adName || "",
+    adNameAuto: typeof a.adNameAuto === "boolean" ? a.adNameAuto : !a.adName,
+    partnership: !!a.partnership,
+    sponsorId: a.sponsorId || "",
+    sponsorLabel: a.sponsorLabel || "",
+    format:
+      a.format === "carousel"
+        ? ("carousel" as const)
+        : a.format === "post"
+          ? ("post" as const)
+          : ("single" as const),
+    letMetaOrder: !!a.letMetaOrder,
+    igPost: a.igPost || null,
+    cards: (a.cards || [])
+      .filter((c: any) => c?.r2Url)
+      .map((c: any) => ({
+        cardId: nextId(),
+        headline: c.headline || "",
+        link: c.link || "",
+        slot: {
+          kind: c.kind,
+          fileName: c.fileName || "card",
+          previewUrl: c.r2Url,
+          uploading: false,
+          progress: 100,
+          r2Url: c.r2Url,
+          thumbUrl: c.thumbUrl || null,
+          error: null,
+        },
+        vertical: c.vertical?.r2Url
+          ? {
+              kind: c.vertical.kind,
+              fileName: c.vertical.fileName || "card-9x16",
+              previewUrl: c.vertical.r2Url,
+              uploading: false,
+              progress: 100,
+              r2Url: c.vertical.r2Url,
+              thumbUrl: c.vertical.thumbUrl || null,
+              error: null,
+            }
+          : null,
+      })),
+    copy: { ...emptyCopy(null), ...(a.copy || {}) },
+    feed: a.feed?.r2Url
+      ? {
+          kind: a.feed.kind,
+          fileName: a.feed.fileName || "creative",
+          previewUrl: a.feed.r2Url,
+          uploading: false,
+          progress: 100,
+          r2Url: a.feed.r2Url,
+          thumbUrl: a.feed.thumbUrl || null,
+          error: null,
+          ...slotTextFields(a.feed),
+        }
+      : null,
+    vertical: a.vertical?.r2Url
+      ? {
+          kind: a.vertical.kind,
+          fileName: a.vertical.fileName || "creative",
+          previewUrl: a.vertical.r2Url,
+          uploading: false,
+          progress: 100,
+          r2Url: a.vertical.r2Url,
+          thumbUrl: a.vertical.thumbUrl || null,
+          error: null,
+          ...slotTextFields(a.vertical),
+        }
+      : null,
+  }));
+}
+
+/**
+ * The restorable form of a batch. Published/submitted ads are left out — a
+ * resurrected "done" ad would arrive as a re-publishable draft.
+ */
+function serializeAds(ads: AdState[]) {
+  return ads.filter((a) => a.phase !== "done").map((a) => ({
+    adName: a.adName,
+    adNameAuto: a.adNameAuto,
+    partnership: a.partnership,
+    sponsorId: a.sponsorId,
+    sponsorLabel: a.sponsorLabel,
+    format: a.format,
+    letMetaOrder: a.letMetaOrder,
+    igPost: a.igPost,
+    cards: a.cards
+      .filter((c) => c.slot.r2Url)
+      .map((c) => ({
+        kind: c.slot.kind,
+        fileName: c.slot.fileName,
+        r2Url: c.slot.r2Url,
+        thumbUrl: c.slot.thumbUrl,
+        headline: c.headline,
+        link: c.link,
+        vertical: c.vertical?.r2Url
+          ? {
+              kind: c.vertical.kind,
+              fileName: c.vertical.fileName,
+              r2Url: c.vertical.r2Url,
+              thumbUrl: c.vertical.thumbUrl,
+            }
+          : null,
+      })),
+    copy: a.copy,
+    feed: a.feed?.r2Url
+      ? {
+          kind: a.feed.kind,
+          fileName: a.feed.fileName,
+          r2Url: a.feed.r2Url,
+          thumbUrl: a.feed.thumbUrl,
+          ...slotTextFields(a.feed),
+        }
+      : null,
+    vertical: a.vertical?.r2Url
+      ? {
+          kind: a.vertical.kind,
+          fileName: a.vertical.fileName,
+          r2Url: a.vertical.r2Url,
+          thumbUrl: a.vertical.thumbUrl,
+          ...slotTextFields(a.vertical),
+        }
+      : null,
+  }));
+}
+
+/** True once an ad holds anything worth keeping. */
+function adHasContent(a: AdState): boolean {
+  return !!(
+    a.feed ||
+    a.vertical ||
+    a.cards.length ||
+    a.igPost ||
+    a.adName.trim() ||
+    a.copy.primaryText.trim() ||
+    a.copy.headline.trim()
+  );
+}
+
+function adUploading(a: AdState): boolean {
+  return !!(
+    a.feed?.uploading ||
+    a.vertical?.uploading ||
+    a.cards.some((c) => c.slot.uploading || c.vertical?.uploading)
+  );
+}
+
 export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -482,6 +645,9 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
   /** Ad name a recreated copy came from, for the one-off banner on the Create tab. */
   const [recreatedFrom, setRecreatedFrom] = useState<string | null>(null);
   const restoredRef = useRef(false);
+  /** The batch being worked on, and the ones set aside for later. */
+  const [batchName, setBatchName] = useState("");
+  const [parked, setParked] = useState<ParkedBatch[]>([]);
   const templateLib = useTemplateLibrary();
 
   const selected = ads.find((a) => a.localId === selectedId) || null;
@@ -588,6 +754,11 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
     if (restoredRef.current) return;
     restoredRef.current = true;
     try {
+      const rawParked = localStorage.getItem(PARKED_KEY);
+      const list = rawParked ? JSON.parse(rawParked) : [];
+      if (Array.isArray(list)) setParked(list.filter((b) => b?.id && Array.isArray(b.ads)));
+    } catch {}
+    try {
       const raw = localStorage.getItem(DRAFT_KEY);
       if (!raw) {
         setAds([newAd(null)]);
@@ -596,78 +767,8 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
       const saved = JSON.parse(raw);
       setCampaignId(saved.campaignId || "");
       setAdsetId(saved.adsetId || "");
-      const restored: AdState[] = (saved.ads || []).map((a: any) => ({
-        ...newAd(null),
-        adName: a.adName || "",
-        adNameAuto: typeof a.adNameAuto === "boolean" ? a.adNameAuto : !a.adName,
-        partnership: !!a.partnership,
-        sponsorId: a.sponsorId || "",
-        sponsorLabel: a.sponsorLabel || "",
-        format:
-          a.format === "carousel"
-            ? ("carousel" as const)
-            : a.format === "post"
-              ? ("post" as const)
-              : ("single" as const),
-        letMetaOrder: !!a.letMetaOrder,
-        igPost: a.igPost || null,
-        cards: (a.cards || [])
-          .filter((c: any) => c?.r2Url)
-          .map((c: any) => ({
-            cardId: nextId(),
-            headline: c.headline || "",
-            link: c.link || "",
-            slot: {
-              kind: c.kind,
-              fileName: c.fileName || "card",
-              previewUrl: c.r2Url,
-              uploading: false,
-              progress: 100,
-              r2Url: c.r2Url,
-              thumbUrl: c.thumbUrl || null,
-              error: null,
-            },
-            vertical: c.vertical?.r2Url
-              ? {
-                  kind: c.vertical.kind,
-                  fileName: c.vertical.fileName || "card-9x16",
-                  previewUrl: c.vertical.r2Url,
-                  uploading: false,
-                  progress: 100,
-                  r2Url: c.vertical.r2Url,
-                  thumbUrl: c.vertical.thumbUrl || null,
-                  error: null,
-                }
-              : null,
-          })),
-        copy: { ...emptyCopy(null), ...(a.copy || {}) },
-        feed: a.feed?.r2Url
-          ? {
-              kind: a.feed.kind,
-              fileName: a.feed.fileName || "creative",
-              previewUrl: a.feed.r2Url,
-              uploading: false,
-              progress: 100,
-              r2Url: a.feed.r2Url,
-              thumbUrl: a.feed.thumbUrl || null,
-              error: null,
-              ...slotTextFields(a.feed),
-            }
-          : null,
-        vertical: a.vertical?.r2Url
-          ? {
-              kind: a.vertical.kind,
-              fileName: a.vertical.fileName || "creative",
-              previewUrl: a.vertical.r2Url,
-              uploading: false,
-              progress: 100,
-              r2Url: a.vertical.r2Url,
-              thumbUrl: a.vertical.thumbUrl || null,
-              error: null,
-              ...slotTextFields(a.vertical),
-            }
-          : null,
-      }));
+      setBatchName(typeof saved.name === "string" ? saved.name : "");
+      const restored = restoreAds(saved.ads);
       setAds(restored.length ? restored : [newAd(null)]);
     } catch {
       setAds([newAd(null)]);
@@ -703,59 +804,12 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
         JSON.stringify({
           campaignId,
           adsetId,
-          // Published/submitted ads must not be restored on refresh — a
-          // resurrected "done" ad would arrive as a re-publishable draft.
-          ads: ads.filter((a) => a.phase !== "done").map((a) => ({
-            adName: a.adName,
-            adNameAuto: a.adNameAuto,
-            partnership: a.partnership,
-            sponsorId: a.sponsorId,
-            sponsorLabel: a.sponsorLabel,
-            format: a.format,
-            letMetaOrder: a.letMetaOrder,
-            igPost: a.igPost,
-            cards: a.cards
-              .filter((c) => c.slot.r2Url)
-              .map((c) => ({
-                kind: c.slot.kind,
-                fileName: c.slot.fileName,
-                r2Url: c.slot.r2Url,
-                thumbUrl: c.slot.thumbUrl,
-                headline: c.headline,
-                link: c.link,
-                vertical: c.vertical?.r2Url
-                  ? {
-                      kind: c.vertical.kind,
-                      fileName: c.vertical.fileName,
-                      r2Url: c.vertical.r2Url,
-                      thumbUrl: c.vertical.thumbUrl,
-                    }
-                  : null,
-              })),
-            copy: a.copy,
-            feed: a.feed?.r2Url
-              ? {
-                  kind: a.feed.kind,
-                  fileName: a.feed.fileName,
-                  r2Url: a.feed.r2Url,
-                  thumbUrl: a.feed.thumbUrl,
-                  ...slotTextFields(a.feed),
-                }
-              : null,
-            vertical: a.vertical?.r2Url
-              ? {
-                  kind: a.vertical.kind,
-                  fileName: a.vertical.fileName,
-                  r2Url: a.vertical.r2Url,
-                  thumbUrl: a.vertical.thumbUrl,
-                  ...slotTextFields(a.vertical),
-                }
-              : null,
-          })),
+          name: batchName,
+          ads: serializeAds(ads),
         })
       );
     } catch {}
-  }, [ads, campaignId, adsetId]);
+  }, [ads, campaignId, adsetId, batchName]);
 
   const updateAd = useCallback((localId: string, patch: Partial<AdState>) => {
     setAds((prev) => prev.map((a) => (a.localId === localId ? { ...a, ...patch } : a)));
@@ -1739,6 +1793,64 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
   const shareDefaultTitle =
     ads.find((a) => a.partnership && a.sponsorLabel.trim())?.sponsorLabel.trim() || "";
 
+  // Batches: set the current one aside and start (or reopen) another, so a
+  // batch waiting on a creator's reply doesn't hold up the launcher.
+  const batchHasWork = ads.some((a) => a.phase !== "done" && adHasContent(a));
+  const batchBusy = publishing || ads.some(adUploading);
+  const switchBatch = (toId: string | null) => {
+    if (batchBusy) return;
+    const target = toId ? parked.find((b) => b.id === toId) : null;
+    if (toId && !target) return;
+    let next = parked.filter((b) => b.id !== toId);
+    if (batchHasWork) {
+      next = [
+        {
+          id: nextId(),
+          name:
+            batchName.trim() ||
+            shareDefaultTitle ||
+            `Batch · ${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })}`,
+          savedAt: new Date().toISOString(),
+          campaignId,
+          adsetId,
+          ads: serializeAds(ads.filter(adHasContent)),
+        },
+        ...next,
+      ];
+    }
+    try {
+      localStorage.setItem(PARKED_KEY, JSON.stringify(next));
+    } catch {
+      // Not saved — leave the current batch on screen rather than lose it.
+      alert("Couldn't save this batch in the browser, so it's been left open.");
+      return;
+    }
+    setParked(next);
+    if (target) {
+      setCampaignId(target.campaignId || "");
+      setAdsetId(target.adsetId || "");
+      const restored = restoreAds(target.ads);
+      setAds(restored.length ? restored : [newAd(defaults)]);
+      setBatchName(target.name);
+    } else {
+      setAds([newAd(defaults)]);
+      setBatchName("");
+    }
+    setSelectedId(null);
+    setRecreatedFrom(null);
+    groupAdsetsRef.current.clear();
+  };
+  const deleteParked = (id: string) => {
+    const b = parked.find((x) => x.id === id);
+    if (!b) return;
+    if (!confirm(`Delete the saved batch "${b.name}" (${b.ads.length} ad${b.ads.length === 1 ? "" : "s"})? This can't be undone.`)) return;
+    const next = parked.filter((x) => x.id !== id);
+    try {
+      localStorage.setItem(PARKED_KEY, JSON.stringify(next));
+    } catch {}
+    setParked(next);
+  };
+
   const readyCount = ads.filter((a) => !validateAd(a) && a.phase !== "done").length;
   const allDone = ads.length > 0 && ads.every((a) => a.phase === "done");
   const ctaLabel = useMemo(
@@ -1932,6 +2044,57 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
               </button>
             </div>
           )}
+          {/* Batches — name this one, set it aside, reopen a saved one */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <input
+              value={batchName}
+              onChange={(e) => setBatchName(e.target.value.slice(0, 60))}
+              placeholder="Name this batch"
+              aria-label="Batch name"
+              className="w-44 border border-gray-300 rounded-md px-2.5 py-1 text-[12.5px] bg-white"
+            />
+            <button
+              onClick={() => switchBatch(null)}
+              disabled={!batchHasWork || batchBusy}
+              title={
+                batchBusy
+                  ? "Wait for uploads or publishing to finish"
+                  : "Keeps this batch exactly as it is and opens an empty one. Reopen it any time."
+              }
+              className="flex items-center gap-1 border border-gray-300 rounded-md px-2.5 py-1 text-[12.5px] text-gray-700 bg-white hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Plus className="h-3.5 w-3.5" /> Save &amp; start a new batch
+            </button>
+            {parked.length > 0 && (
+              <span className="text-[11px] uppercase tracking-wide text-gray-400 ml-2">Saved</span>
+            )}
+            {parked.map((b) => (
+              <span
+                key={b.id}
+                className="flex items-center border border-gray-200 rounded-full bg-white text-[12px] text-gray-700"
+              >
+                <button
+                  onClick={() => switchBatch(b.id)}
+                  disabled={batchBusy}
+                  title={
+                    batchHasWork
+                      ? "Open this batch — the current one is saved in its place"
+                      : "Open this batch"
+                  }
+                  className="pl-3 pr-1.5 py-1 hover:text-gray-900 disabled:opacity-50"
+                >
+                  {b.name} <span className="text-gray-400">· {b.ads.length}</span>
+                </button>
+                <button
+                  onClick={() => deleteParked(b.id)}
+                  aria-label={`Delete saved batch ${b.name}`}
+                  className="pr-2 pl-0.5 py-1 text-gray-300 hover:text-red-600"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
           {/* Top bar — destination + batch */}
           <div className="bg-white border border-gray-200 rounded-lg px-4 py-2.5 flex items-end gap-3 flex-wrap">
             <div>
