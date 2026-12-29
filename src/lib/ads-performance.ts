@@ -313,7 +313,9 @@ export function groupByCreator(ads: PerfAd[]) {
 
 // ── New ad tests ────────────────────────────────────────────────────────────
 
-export type LaunchWindow = 7 | 14 | 30;
+// "all" drops the age cut entirely: every ad that delivered in the range, so
+// older (often paused) ads can be reviewed and re-scaled from the same board.
+export type LaunchWindow = 7 | 14 | 30 | "all";
 
 export interface NewCreatorRow {
   handle: string;
@@ -354,6 +356,20 @@ export function newTests(
   allScopeAds: PerfAd[],
   windowDays: LaunchWindow,
 ): NewTests {
+  if (windowDays === "all") {
+    // No cohort split: nothing is "established", so there is no benchmark and
+    // no creator can be called new. Undated ads belong here too.
+    const creators = new Set(inRange.map((a) => a.handle).filter(Boolean));
+    return {
+      ads: inRange,
+      metrics: aggregate(inRange),
+      benchmark: aggregate([]),
+      newCreators: [],
+      creatorCount: creators.size,
+      undated: 0,
+    };
+  }
+
   const isNew = (a: PerfAd) => a.days_live != null && a.days_live <= windowDays;
 
   const fresh = inRange.filter(isNew);
