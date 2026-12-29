@@ -337,6 +337,13 @@ export interface PromotableAd {
   creativeKind: "post" | "customised" | "existing-post";
   /** True when scaling on the existing post really carries the engagement over */
   keepsEngagement: boolean;
+  /** Where the ad sends people now; null when it has no link */
+  landingUrl: string | null;
+  urlTags: string | null;
+  /** False when the link belongs to an existing post and can't be swapped */
+  canChangeLanding: boolean;
+  /** True when a new link still runs on the same Instagram post (link is on the button) */
+  relinkKeepsPost: boolean;
 }
 
 export interface PromoteAdRequest {
@@ -351,6 +358,11 @@ export interface PromoteAdRequest {
    * copy endpoint: same media, new post, engagement starts at zero.
    */
   mode?: "post" | "copy";
+  /**
+   * Send the new ad to a different landing page. Builds a new creative with
+   * the link swapped, so it is a new post and engagement starts at zero.
+   */
+  landingUrl?: string | null;
 }
 
 export interface PromoteAdResult {

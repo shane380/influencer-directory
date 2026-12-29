@@ -78,6 +78,7 @@ export async function POST(request: Request) {
       name: typeof body.name === "string" ? body.name : null,
       status,
       mode,
+      landingUrl: typeof body.landingUrl === "string" && body.landingUrl.trim() ? body.landingUrl : null,
       partnershipSponsorId: source.partnershipSponsorId,
     });
     console.log(
