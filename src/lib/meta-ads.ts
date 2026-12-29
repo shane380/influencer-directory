@@ -908,6 +908,40 @@ export interface AdLandingPage {
   instagramPermalink: string | null;
 }
 
+/** The destination link a creative carries in its own spec, if it has one. */
+function creativeLink(c: any): string | null {
+  const spec = c?.object_story_spec || {};
+  return (
+    spec.link_data?.link ||
+    spec.video_data?.call_to_action?.value?.link ||
+    spec.link_data?.child_attachments?.[0]?.link ||
+    c?.asset_feed_spec?.link_urls?.[0]?.website_url ||
+    // Ads built on an Instagram post keep their link on the button alone.
+    c?.call_to_action?.value?.link ||
+    c?.link_url ||
+    null
+  );
+}
+
+/** The link on the post itself — the only place an existing-post ad has one. */
+async function postLink(postId: string | null | undefined): Promise<string | null> {
+  if (!postId) return null;
+  try {
+    const post = await graphGet(postId, {
+      fields: "call_to_action,attachments{url,unshimmed_url}",
+    });
+    return (
+      post.call_to_action?.value?.link ||
+      post.attachments?.data?.[0]?.unshimmed_url ||
+      post.attachments?.data?.[0]?.url ||
+      null
+    );
+  } catch {
+    // Post may not be readable with this token; the URL simply stays unknown.
+    return null;
+  }
+}
+
 /**
  * Read the landing page back off a live ad. The link lives in different
  * places depending on how the creative was built: single-image/video ads put
@@ -917,34 +951,12 @@ export interface AdLandingPage {
 export async function getAdLandingPage(adId: string): Promise<AdLandingPage> {
   const ad = await graphGet(adId, {
     fields:
-      "creative{link_url,url_tags,instagram_permalink_url,effective_object_story_id," +
+      "creative{link_url,url_tags,instagram_permalink_url,effective_object_story_id,call_to_action," +
       "object_story_spec{link_data{link,child_attachments{link}},video_data{call_to_action}}," +
       "asset_feed_spec{link_urls}}",
   });
   const c = ad.creative || {};
-  const spec = c.object_story_spec || {};
-  let url: string | null =
-    spec.link_data?.link ||
-    spec.video_data?.call_to_action?.value?.link ||
-    spec.link_data?.child_attachments?.[0]?.link ||
-    c.asset_feed_spec?.link_urls?.[0]?.website_url ||
-    c.link_url ||
-    null;
-
-  if (!url && c.effective_object_story_id) {
-    try {
-      const post = await graphGet(c.effective_object_story_id, {
-        fields: "call_to_action,attachments{url,unshimmed_url}",
-      });
-      url =
-        post.call_to_action?.value?.link ||
-        post.attachments?.data?.[0]?.unshimmed_url ||
-        post.attachments?.data?.[0]?.url ||
-        null;
-    } catch {
-      // Post may not be readable with this token; the URL simply stays unknown.
-    }
-  }
+  const url = creativeLink(c) || (await postLink(c.effective_object_story_id));
 
   return {
     url,
@@ -1068,7 +1080,8 @@ export async function getPromotableAd(adId: string): Promise<PromotableAd> {
     fields:
       "id,name,adset_id,adset{name},campaign_id,campaign{name}," +
       "creative{id,effective_object_story_id,effective_instagram_media_id," +
-      "instagram_user_id,object_story_spec,asset_feed_spec{ad_formats},object_story_id}",
+      "instagram_user_id,object_story_spec,asset_feed_spec{ad_formats,link_urls},object_story_id," +
+      "link_url,url_tags,call_to_action,source_instagram_media_id}",
   });
   const creative = ad.creative || {};
   const postId: string | null = creative.effective_object_story_id || null;
@@ -1081,6 +1094,15 @@ export async function getPromotableAd(adId: string): Promise<PromotableAd> {
   // Post ids are "<pageId>_<postId>"; the prefix is the owning page.
   const pageId: string | null =
     creative.object_story_spec?.page_id || (postId ? postId.split("_")[0] : null) || null;
+  // The link can only be swapped where the creative spells it out itself; an
+  // existing-post ad's link belongs to the post and can't be overridden.
+  const canChangeLanding = !!(
+    creative.asset_feed_spec?.link_urls?.length ||
+    oss.link_data?.link ||
+    oss.video_data?.call_to_action?.value?.link ||
+    (creative.source_instagram_media_id && creative.call_to_action?.value?.link)
+  );
+  const landingUrl = creativeLink(creative) || (await postLink(postId));
 
   return {
     adId: String(ad.id),
@@ -1099,7 +1121,103 @@ export async function getPromotableAd(adId: string): Promise<PromotableAd> {
     partnershipUnresolved: false,
     creativeKind,
     keepsEngagement: creativeKind !== "customised" && !!postId,
+    landingUrl,
+    urlTags: creative.url_tags || null,
+    canChangeLanding,
+    relinkKeepsPost: !creative.asset_feed_spec && !!creative.source_instagram_media_id,
   };
+}
+
+/**
+ * Creative params for a twin of `creative` that sends people to `newUrl`.
+ * Everything else is carried over as Meta reports it. Meta fixes a post's link
+ * when the post is made, so this is always a NEW post: engagement starts over.
+ */
+function relinkedCreativeParams(creative: any, newUrl: string): Record<string, any> {
+  const oldUrl = creativeLink(creative);
+  const swap = (link: unknown) => (!link || link === oldUrl ? newUrl : link);
+  const oss = JSON.parse(JSON.stringify(creative.object_story_spec || {}));
+  const params: Record<string, any> = {};
+
+  if (creative.asset_feed_spec) {
+    const afs = JSON.parse(JSON.stringify(creative.asset_feed_spec));
+    const links: any[] = afs.link_urls || [];
+    if (!links.length) throw new MetaApiError("This ad's creative has no link to change", null);
+    const hit = links.some((l) => l.website_url === oldUrl);
+    links.forEach((l, i) => {
+      if (hit ? l.website_url === oldUrl : i === 0) {
+        l.website_url = newUrl;
+        // A display link written for the old page would now mislead.
+        delete l.display_url;
+      }
+    });
+    // Meta reports both forms of a thumbnail but accepts only one back.
+    for (const v of afs.videos || []) {
+      if (v.thumbnail_hash) delete v.thumbnail_url;
+    }
+    for (const img of afs.images || []) {
+      delete img.url;
+    }
+    params.asset_feed_spec = afs;
+    params.object_story_spec = oss;
+  } else if (oss.video_data?.call_to_action?.value?.link) {
+    oss.video_data.call_to_action.value.link = newUrl;
+    if (oss.video_data.image_hash) delete oss.video_data.image_url;
+    params.object_story_spec = oss;
+  } else if (oss.link_data?.link) {
+    const ld = oss.link_data;
+    ld.link = newUrl;
+    if (ld.call_to_action?.value?.link) ld.call_to_action.value.link = swap(ld.call_to_action.value.link);
+    if (ld.image_hash) delete ld.picture;
+    for (const child of ld.child_attachments || []) {
+      child.link = swap(child.link);
+      if (child.call_to_action?.value?.link) {
+        child.call_to_action.value.link = swap(child.call_to_action.value.link);
+      }
+      if (child.image_hash) delete child.picture;
+    }
+    params.object_story_spec = oss;
+  } else if (creative.source_instagram_media_id && creative.call_to_action?.value) {
+    // Built on an Instagram post: the link sits on the button, not the post,
+    // so the new ad still runs on that same Instagram post.
+    params.source_instagram_media_id = creative.source_instagram_media_id;
+    if (creative.actor_id) params.object_id = creative.actor_id;
+    if (creative.instagram_user_id) params.instagram_user_id = creative.instagram_user_id;
+    params.call_to_action = {
+      ...creative.call_to_action,
+      value: { ...creative.call_to_action.value, link: newUrl },
+    };
+  } else {
+    throw new MetaApiError(
+      "This ad runs on an existing post, and a post's link can't be changed — build it as a new ad instead",
+      null
+    );
+  }
+
+  if (creative.url_tags) params.url_tags = creative.url_tags;
+  if (creative.degrees_of_freedom_spec) {
+    // Older ads still report the bundled "standard enhancements" switch, which
+    // Meta no longer accepts on a new creative; the per-feature ones carry over.
+    const dof = JSON.parse(JSON.stringify(creative.degrees_of_freedom_spec));
+    delete dof.creative_features_spec?.standard_enhancements;
+    params.degrees_of_freedom_spec = dof;
+  }
+  return params;
+}
+
+/** A usable http(s) landing page, tidied; throws with a readable reason if not. */
+function cleanLandingUrl(raw: string): string {
+  const value = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new MetaApiError("That landing page isn't a full web address (https://…)", null);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new MetaApiError("The landing page must start with https://", null);
+  }
+  return value;
 }
 
 /**
@@ -1116,6 +1234,41 @@ export async function promoteAdToAdset(
 
   const source = await getPromotableAd(input.adId);
   const name = (input.name || source.adName).trim() || source.adName;
+
+  // A different landing page means a new creative, whichever way the ad would
+  // otherwise have been scaled — the link is part of the post.
+  const landingUrl = input.landingUrl ? cleanLandingUrl(input.landingUrl) : null;
+  if (landingUrl && landingUrl !== source.landingUrl) {
+    const full = await graphGet(input.adId, {
+      fields:
+        "creative{object_story_spec,asset_feed_spec,url_tags,link_url,degrees_of_freedom_spec," +
+        "call_to_action,source_instagram_media_id,actor_id,instagram_user_id}",
+    });
+    const creativeParams = relinkedCreativeParams(full.creative || {}, landingUrl);
+    creativeParams.name = `${name} — creative`;
+    if (input.partnershipSponsorId) {
+      creativeParams.instagram_branded_content = { sponsor_id: input.partnershipSponsorId };
+      const sponsorPageId = source.instagramUserId
+        ? await resolveSponsorPageId(source.instagramUserId, input.partnershipSponsorId)
+        : null;
+      if (sponsorPageId) {
+        creativeParams.facebook_branded_content = { sponsor_page_id: sponsorPageId };
+      }
+    }
+    if (opts.validateOnly) creativeParams.execution_options = ["validate_only"];
+    const created = await graphPost(`${actId}/adcreatives`, creativeParams);
+    const newCreativeId = opts.validateOnly ? source.creativeId : String(created.id);
+
+    const relinkedAd: Record<string, any> = {
+      name,
+      adset_id: input.adsetId,
+      creative: { creative_id: newCreativeId },
+      status: input.status === "ACTIVE" ? "ACTIVE" : "PAUSED",
+    };
+    if (opts.validateOnly) relinkedAd.execution_options = ["validate_only"];
+    const made = await graphPost(`${actId}/ads`, relinkedAd);
+    return { adId: opts.validateOnly ? "" : String(made.id), creativeId: newCreativeId, postId: "" };
+  }
 
   // Fresh duplicate: Meta's copy endpoint re-creates the creative (and even
   // re-uploads the videos), so the copy is a faithful new ad on a new post.

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, ExternalLink, Loader2, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ExternalLink, Loader2, Pencil, Undo2, XCircle } from "lucide-react";
 import type { CampaignSummary, PromotableAd, TargetsResponse } from "@/types/meta-ads";
 import { NewAdsetDialog } from "./new-adset-dialog";
 
@@ -29,12 +29,37 @@ type RunState =
 
 const CANT_KEEP = "Can't keep engagement — separate feed/vertical creatives";
 
-/** Why an ad can't be scaled as-is; null when it can. */
-function blocker(src: SourceState, adsetId: string, includeFresh: boolean): string | null {
+/** A typed landing page, with https:// assumed when it was left off; null if unusable. */
+function tidyUrl(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  try {
+    const u = new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
+    return u.hostname.includes(".") ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The page without the protocol or tracking noise. */
+function readableUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.host.replace(/^www\./, "")}${u.pathname}`.replace(/\/$/, "");
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * Why an ad can't be scaled as-is; null when it can. A changed landing page
+ * always builds a new ad, so it stands in for the "fresh copy" tick.
+ */
+function blocker(src: SourceState, adsetId: string, includeFresh: boolean, relinked = false): string | null {
   if ("error" in src) return src.error;
   if (src.ad.partnershipUnresolved) return "Partnership ad not published from here";
   if (adsetId && src.ad.adsetId === adsetId) return "Already in that ad set";
-  if (!src.ad.keepsEngagement && !includeFresh) {
+  if (!src.ad.keepsEngagement && !includeFresh && !relinked) {
     return src.ad.postId ? CANT_KEEP : "No post to reuse";
   }
   return null;
@@ -63,6 +88,12 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
   const [includeFresh, setIncludeFresh] = useState(false);
   const [runs, setRuns] = useState<Record<string, RunState>>({});
   const [running, setRunning] = useState(false);
+
+  // New landing pages, by ad id. Only ads whose page was changed are in here.
+  const [links, setLinks] = useState<Record<string, string>>({});
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draftLink, setDraftLink] = useState("");
+  const [bulkLink, setBulkLink] = useState("");
   const finished = !running && Object.keys(runs).length > 0;
 
   useEffect(() => {
@@ -122,13 +153,48 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
   );
 
   const loaded = !!targets && Object.keys(sources).length === ads.length;
-  const eligible = ads.filter((a) => sources[a.adId] && !blocker(sources[a.adId], adsetId, includeFresh));
+  const relinked = (adId: string) => !!links[adId];
+  const eligible = ads.filter(
+    (a) => sources[a.adId] && !blocker(sources[a.adId], adsetId, includeFresh, relinked(a.adId))
+  );
   const freshCandidates = ads.filter((a) => {
     const src = sources[a.adId];
-    return src && "ad" in src && !src.ad.keepsEngagement && !blocker(src, adsetId, true);
+    return (
+      src && "ad" in src && !src.ad.keepsEngagement && !relinked(a.adId) && !blocker(src, adsetId, true)
+    );
   });
-  const freshCount = includeFresh ? freshCandidates.length : 0;
+  // "Fresh" = a new post: either the post can't be reused, or the link changed
+  // on an ad whose link is part of its post.
+  const startsFresh = (adId: string) => {
+    const src = sources[adId];
+    if (!src || !("ad" in src)) return false;
+    return relinked(adId) ? !src.ad.relinkKeepsPost : !src.ad.keepsEngagement;
+  };
+  const freshCount = eligible.filter((a) => startsFresh(a.adId)).length;
   const keepCount = eligible.length - freshCount;
+
+  const changeable = ads.filter((a) => {
+    const src = sources[a.adId];
+    return src && "ad" in src && src.ad.canChangeLanding;
+  });
+  const bulkUrl = tidyUrl(bulkLink);
+
+  function setLink(adId: string, raw: string) {
+    const src = sources[adId];
+    const url = tidyUrl(raw);
+    setLinks((prev) => {
+      const next = { ...prev };
+      // Typing the page it already has is not a change.
+      if (!url || (src && "ad" in src && src.ad.landingUrl === url)) delete next[adId];
+      else next[adId] = url;
+      return next;
+    });
+  }
+  function applyToAll() {
+    if (!bulkUrl) return;
+    for (const a of changeable) setLink(a.adId, bulkUrl);
+    setEditing(null);
+  }
   const canSubmit =
     loaded && !!adsetId && eligible.length > 0 && !running && !finished && (!single || name.trim().length > 0);
 
@@ -156,7 +222,7 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
     setRunning(true);
     const initial: Record<string, RunState> = {};
     for (const a of ads) {
-      const why = blocker(sources[a.adId], adsetId, includeFresh);
+      const why = blocker(sources[a.adId], adsetId, includeFresh, relinked(a.adId));
       initial[a.adId] = why ? { phase: "skipped", reason: why } : { phase: "queued" };
     }
     setRuns(initial);
@@ -181,6 +247,7 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
               const src = sources[a.adId];
               return src && "ad" in src && src.ad.keepsEngagement ? "post" : "copy";
             })(),
+            landingUrl: links[a.adId] || null,
           }),
         });
         const data = await res.json();
@@ -243,13 +310,14 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-      <div className="bg-white rounded-xl shadow-xl w-full max-w-[600px] max-h-[90vh] overflow-y-auto p-5">
+      <div className="bg-white rounded-xl shadow-xl w-full max-w-[680px] max-h-[90vh] overflow-y-auto p-5">
         <p className="text-sm font-semibold text-gray-900">
           Scale to CBO{single ? "" : ` · ${ads.length} ads`}
         </p>
         <p className="text-[12px] text-gray-500 mb-4">
           Runs {single ? "this ad" : "these ads"} again in a scaling ad set as new ads on the{" "}
           <span className="font-medium text-gray-700">same posts</span>, so their likes and comments carry over.
+          Click a landing page to check it, or change it before it goes in.
         </p>
 
         {!loaded && !loadError && (
@@ -268,18 +336,46 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
         {loaded && (
           <div className="space-y-4">
             {/* The ads being scaled, each with what blocks it or how its run went. */}
-            <div className="bg-gray-50 border border-gray-200 rounded-lg px-3 py-2.5 max-h-[220px] overflow-y-auto">
+            {!single && !finished && changeable.length > 1 && (
+              <div>
+                <label className={labelCls}>Send all to one landing page (optional)</label>
+                <div className="flex gap-2">
+                  <input
+                    value={bulkLink}
+                    onChange={(e) => setBulkLink(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") applyToAll();
+                    }}
+                    disabled={running}
+                    placeholder="Paste a link, e.g. namaclo.com/collections/…"
+                    className={inputCls}
+                  />
+                  <button
+                    onClick={applyToAll}
+                    disabled={!bulkUrl || running}
+                    className="flex-shrink-0 px-3 py-1.5 text-[12.5px] font-medium border border-gray-300 rounded-md text-gray-800 hover:bg-gray-50 disabled:opacity-40"
+                  >
+                    Apply to {changeable.length}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="bg-gray-50 border border-gray-200 rounded-lg px-3 py-2.5 max-h-[300px] overflow-y-auto">
               <p className="text-[10px] uppercase tracking-wide text-gray-400 mb-1.5">
                 Scaling {single ? "" : `${eligible.length} of ${ads.length}`}
               </p>
               <ul className="space-y-1.5">
                 {ads.map((a) => {
                   const src = sources[a.adId];
-                  const why = blocker(src, adsetId, includeFresh);
+                  const newLink = links[a.adId];
+                  const why = blocker(src, adsetId, includeFresh, !!newLink);
                   const info = "ad" in src ? src.ad : null;
+                  const page = newLink || info?.landingUrl || null;
+                  const locked = running || finished;
                   return (
                     <li key={a.adId} className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <p className="text-[12.5px] text-gray-900 truncate">
                           {info?.adName || a.adName || "Untitled ad"}
                         </p>
@@ -287,12 +383,99 @@ export function ScaleToCboDialog({ ads, onClose, onScaled }: Props) {
                           {info ? `${info.campaignName || "—"} › ${info.adsetName || "—"}` : ""}
                           {info?.partnershipSponsorId ? " · partnership tag re-attached" : ""}
                         </p>
+                        {info && editing === a.adId ? (
+                          <form
+                            className="flex gap-1.5 mt-1"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              setLink(a.adId, draftLink);
+                              setEditing(null);
+                            }}
+                          >
+                            <input
+                              autoFocus
+                              // Select what's there so a paste replaces it.
+                              onFocus={(e) => e.target.select()}
+                              value={draftLink}
+                              onChange={(e) => setDraftLink(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") {
+                                  e.stopPropagation();
+                                  setEditing(null);
+                                }
+                              }}
+                              placeholder="Paste the new landing page"
+                              className="flex-1 min-w-0 border border-gray-300 rounded px-2 py-1 text-[12px] bg-white"
+                            />
+                            <button
+                              type="submit"
+                              disabled={!tidyUrl(draftLink)}
+                              className="px-2 py-1 text-[11.5px] font-medium text-white bg-gray-900 rounded disabled:bg-gray-300"
+                            >
+                              Set
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditing(null)}
+                              className="px-1.5 py-1 text-[11.5px] text-gray-500 hover:text-gray-900"
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        ) : info ? (
+                          <p className="text-[11.5px] mt-0.5 flex items-center gap-1.5 min-w-0">
+                            <span className="text-gray-400 flex-shrink-0">{newLink ? "Will land on" : "Lands on"}</span>
+                            {page ? (
+                              <a
+                                href={page}
+                                target="_blank"
+                                rel="noreferrer"
+                                title={`Open ${page}`}
+                                className={`truncate underline underline-offset-2 inline-flex items-center gap-1 min-w-0 ${
+                                  newLink ? "text-blue-700 font-medium" : "text-gray-700"
+                                }`}
+                              >
+                                <span className="truncate">{readableUrl(page)}</span>
+                                <ExternalLink className="h-3 w-3 flex-shrink-0" />
+                              </a>
+                            ) : (
+                              <span className="text-gray-400">no link Meta will show</span>
+                            )}
+                            {!locked && info.canChangeLanding && (
+                              <button
+                                onClick={() => {
+                                  setDraftLink(page || "");
+                                  setEditing(a.adId);
+                                }}
+                                className="flex-shrink-0 inline-flex items-center gap-0.5 text-gray-500 hover:text-gray-900"
+                              >
+                                <Pencil className="h-3 w-3" /> Change
+                              </button>
+                            )}
+                            {!locked && newLink && (
+                              <button
+                                onClick={() => setLink(a.adId, "")}
+                                title={info.landingUrl ? `Back to ${readableUrl(info.landingUrl)}` : "Undo"}
+                                className="flex-shrink-0 inline-flex items-center gap-0.5 text-gray-500 hover:text-gray-900"
+                              >
+                                <Undo2 className="h-3 w-3" /> Undo
+                              </button>
+                            )}
+                            {!locked && !info.canChangeLanding && (
+                              <span className="flex-shrink-0 text-gray-400">· fixed to its post</span>
+                            )}
+                          </p>
+                        ) : null}
                       </div>
-                      <div className="flex-shrink-0 text-right">
+                      <div className="flex-shrink-0 text-right max-w-[200px] leading-tight">
                         {runs[a.adId] ? (
                           <RunBadge run={runs[a.adId]} />
                         ) : why ? (
                           <span className="text-[11px] text-amber-700">{why}</span>
+                        ) : info && newLink && info.relinkKeepsPost ? (
+                          <span className="text-[11px] text-emerald-700">New link, same Instagram post</span>
+                        ) : info && newLink ? (
+                          <span className="text-[11px] text-amber-700">New link — new post, no engagement</span>
                         ) : info && !info.keepsEngagement ? (
                           <span className="text-[11px] text-amber-700">Fresh copy — new post, no engagement</span>
                         ) : (
