@@ -714,6 +714,23 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
     () => Array.from(new Set(tests.ads.map((a) => a.campaign).filter(Boolean) as string[])).sort(),
     [tests],
   );
+  // A campaign picked under one date range or age cut may not exist under the
+  // next; fall back to "all" rather than leave the board silently empty.
+  useEffect(() => {
+    if (testCampaign !== "All campaigns" && !testCampaigns.includes(testCampaign)) {
+      setTestCampaign("All campaigns");
+      setTestAdset("All ad sets");
+    }
+  }, [testCampaigns, testCampaign]);
+
+  const anyAge = launchWindow === "all";
+  // Ad age is counted back from the END of the selected range, not from today.
+  const rangeEndsToday = range.end >= new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+  const launchedPhrase = anyAge
+    ? ""
+    : rangeEndsToday
+      ? `in the last ${launchWindow} days`
+      : `in the ${launchWindow} days up to ${range.end}`;
   const adsetQuery = testAdsetQuery.trim().toLowerCase();
   const testAdsets = useMemo(
     () =>
@@ -973,56 +990,50 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                 ]}
               />
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            {/* Compact rows: creative on the left, numbers on one line. The old
+                tall cards put two ads on a screen; this fits the whole ranking. */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               {topAds.map((ad, i) => (
-                <div key={ad.ad_id} className="bg-white border border-gray-200 rounded-lg overflow-hidden flex flex-col">
-                  <div className="relative h-52">
-                    <Thumb ad={ad} onOpen={() => setPreviewAd(ad)} className="w-full h-full" />
-                    <span className="absolute top-2 left-2 w-6 h-6 rounded-md bg-white/90 text-xs font-bold text-gray-900 flex items-center justify-center">
+                <div key={ad.ad_id} className="bg-white border border-gray-200 rounded-lg p-3 flex gap-3 min-w-0">
+                  <div className="relative flex-shrink-0">
+                    <Thumb ad={ad} onOpen={() => setPreviewAd(ad)} className="w-[68px] h-[88px] rounded-md" />
+                    <span className="absolute top-1 left-1 w-5 h-5 rounded bg-white/90 text-[11px] font-bold text-gray-900 flex items-center justify-center">
                       {i + 1}
                     </span>
-                    {ad.format && (
-                      <span className="absolute top-2 right-2 text-[10px] font-semibold text-white bg-black/55 rounded-full px-2 py-0.5">
-                        {ad.format}
-                      </span>
-                    )}
-                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-gray-900/80 to-transparent pt-8 px-3 pb-2.5">
-                      <p className="text-[11px] text-white/80">
-                        {ad.handle ? `@${ad.handle} · paid partnership` : "Brand ad"}
-                      </p>
-                      {ad.hook && <p className="text-xs text-white font-medium line-clamp-2 mt-0.5">{ad.hook}</p>}
-                    </div>
                   </div>
-                  <div className="px-4 pt-3 pb-4 flex-1 flex flex-col">
-                    <div className="flex items-center gap-2">
-                      {canScale && <SelectBox checked={isSelected(ad.ad_id)} onChange={() => toggleSelected(ad)} />}
-                      <p className="text-[13px] font-semibold text-gray-900 truncate">{ad.name || "Untitled ad"}</p>
+                  <div className="flex-1 min-w-0 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center gap-2 min-w-0">
+                        {canScale && <SelectBox checked={isSelected(ad.ad_id)} onChange={() => toggleSelected(ad)} />}
+                        <p className="text-[13px] font-semibold text-gray-900 truncate flex-1 min-w-0" title={ad.name || undefined}>
+                          {ad.name || "Untitled ad"}
+                        </p>
+                        <span className="flex items-center gap-1.5 flex-shrink-0">
+                          <ScaledBadge scaled={ad.scaled} />
+                          {canScale && <ScaleButton compact again={!!ad.scaled} onClick={() => scaleOne(ad)} />}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-gray-400 truncate mt-0.5" title={ad.hook || undefined}>
+                        {ad.handle ? `@${ad.handle}` : "Brand ad"}
+                        {ad.format ? ` · ${ad.format}` : ""}
+                        {ad.campaign ? ` · ${ad.campaign}` : ""}
+                      </p>
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-[11px] text-gray-400 truncate">{ad.campaign || "—"}</p>
-                      <span className="flex items-center gap-1.5">
-                        <ScaledBadge scaled={ad.scaled} />
-                        {canScale && <ScaleButton compact again={!!ad.scaled} onClick={() => scaleOne(ad)} />}
-                      </span>
-                    </div>
-                    <div className="border-t border-gray-100 mt-3 pt-3 flex items-end justify-between">
+                    <div className="flex items-end gap-x-5 gap-y-1 flex-wrap mt-2">
                       <div>
                         <Label>{METRIC_LABEL[sort]}</Label>
-                        <div className="text-[22px] font-semibold text-gray-900 tabular-nums">
-                          {formatMetric(sort, ad[sort])}
+                        <div className="flex items-baseline gap-1.5">
+                          <span className="text-lg leading-6 font-semibold text-gray-900 tabular-nums">
+                            {formatMetric(sort, ad[sort])}
+                          </span>
+                          <Delta metric={sort} current={ad[sort]} prev={ad.prev?.[sort] ?? null} show={showDeltas} />
                         </div>
                       </div>
-                      <Delta metric={sort} current={ad[sort]} prev={ad.prev?.[sort] ?? null} show={showDeltas} />
-                    </div>
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-2 mt-3">
                       {CARD_METRICS.filter((k) => k !== sort).map((k) => (
                         <div key={k}>
                           <Label>{METRIC_LABEL[k]}</Label>
-                          <div className="flex items-baseline gap-1.5">
-                            <span className="text-[13px] font-semibold text-gray-900 tabular-nums">
-                              {formatMetric(k, ad[k])}
-                            </span>
-                            <Delta metric={k} current={ad[k]} prev={ad.prev?.[k] ?? null} show={showDeltas} />
+                          <div className="text-[13px] leading-6 font-semibold text-gray-900 tabular-nums">
+                            {formatMetric(k, ad[k])}
                           </div>
                         </div>
                       ))}
@@ -1105,10 +1116,14 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
             <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
               <div>
                 <h2 className="text-base font-semibold text-gray-900">
-                  {tab === "wl" ? "New creator ads" : "New ad tests"}
+                  {anyAge
+                    ? tab === "wl" ? "Creator ads in this range" : "Ads in this range"
+                    : tab === "wl" ? "New creator ads" : "New ad tests"}
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Launched in the last {launchWindow} days, against everything older.
+                  {anyAge
+                    ? "Every ad that ran in the date range, new or old, including ones now paused."
+                    : `Launched ${launchedPhrase}, against everything older.`}
                 </p>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -1120,15 +1135,22 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                     { value: "list", label: "List" },
                   ]}
                 />
-                <SegmentedControl
-                  value={String(launchWindow)}
-                  onChange={(v) => setLaunchWindow(Number(v) as LaunchWindow)}
-                  options={[
-                    { value: "7", label: "7 days" },
-                    { value: "14", label: "14 days" },
-                    { value: "30", label: "30 days" },
-                  ]}
-                />
+                {/* The same range as the page header, repeated here because this is
+                    where ads get picked and the header is scrolled out of view. */}
+                <DateRangePicker value={range} onChange={(r) => { setRange(r); setPage(0); }} />
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[12px] text-gray-500">Launched</span>
+                  <SegmentedControl
+                    value={String(launchWindow)}
+                    onChange={(v) => setLaunchWindow(v === "all" ? "all" : (Number(v) as LaunchWindow))}
+                    options={[
+                      { value: "7", label: "7 days" },
+                      { value: "14", label: "14 days" },
+                      { value: "30", label: "30 days" },
+                      { value: "all", label: "Any time" },
+                    ]}
+                  />
+                </div>
               </div>
             </div>
 
@@ -1171,7 +1193,7 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                 </select>
                 {(testCampaign !== "All campaigns" || testAdset !== "All ad sets" || adsetQuery) && (
                   <span className="text-[12px] text-gray-500">
-                    {testAds.length} of {tests.ads.length} new ads
+                    {testAds.length} of {tests.ads.length} {anyAge ? "ads" : "new ads"}
                     {adsetQuery && ` in ${testAdsets.length} ad set${testAdsets.length === 1 ? "" : "s"}`}
                     <button
                       onClick={() => {
@@ -1193,14 +1215,16 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
               // ads launched" — and silently hiding the section reads as a bug.
               <div className="bg-white border border-gray-200 rounded-lg py-10 text-center">
                 <p className="text-sm text-gray-600">
-                  No {tab === "wl" ? "creator " : ""}ads launched in the last {launchWindow} days.
+                  {anyAge
+                    ? `No ${tab === "wl" ? "creator " : ""}ads ran in this date range.`
+                    : `No ${tab === "wl" ? "creator " : ""}ads launched ${launchedPhrase}.`}
                 </p>
-                {launchWindow < 30 && (
+                {!anyAge && (
                   <button
-                    onClick={() => setLaunchWindow(launchWindow === 7 ? 14 : 30)}
+                    onClick={() => setLaunchWindow(launchWindow === 7 ? 14 : launchWindow === 14 ? 30 : "all")}
                     className="text-[13px] text-gray-900 underline underline-offset-2 mt-1.5"
                   >
-                    Try {launchWindow === 7 ? 14 : 30} days
+                    {launchWindow === 30 ? "Show ads of any age" : `Try ${launchWindow === 7 ? 14 : 30} days`}
                   </button>
                 )}
                 {tests.undated > 0 && (
@@ -1216,7 +1240,7 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                 <div className="bg-white border border-gray-200 rounded-lg px-5 py-4 mb-4">
                   <div className="flex items-baseline justify-between gap-3 flex-wrap">
                     <p className="text-[13px] text-gray-900">
-                      <span className="font-semibold">{tests.ads.length}</span> new ad
+                      <span className="font-semibold">{tests.ads.length}</span> {anyAge ? "ad" : "new ad"}
                       {tests.ads.length === 1 ? "" : "s"} from{" "}
                       <span className="font-semibold">{tests.creatorCount}</span> creator
                       {tests.creatorCount === 1 ? "" : "s"}
@@ -1229,9 +1253,11 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                         </>
                       )}
                     </p>
-                    <p className="text-[11px] text-gray-400">
-                      compared against {formatMetric("spend", tests.benchmark.spend)} on established ads
-                    </p>
+                    {!anyAge && (
+                      <p className="text-[11px] text-gray-400">
+                        compared against {formatMetric("spend", tests.benchmark.spend)} on established ads
+                      </p>
+                    )}
                   </div>
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mt-4">
                     {(["spend", "roas", "ctr", "cpa"] as MetricKey[]).map((k) => {
@@ -1240,7 +1266,7 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                       // Rates and costs compare meaningfully against the
                       // established cohort; spend does not (new ads have simply
                       // had less time to spend), so it stays informational.
-                      const comparable = k !== "spend" && mine != null && base != null;
+                      const comparable = !anyAge && k !== "spend" && mine != null && base != null;
                       return (
                         <div key={k}>
                           <Label>{METRIC_LABEL[k]}</Label>
@@ -1256,7 +1282,7 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                             </div>
                           ) : (
                             <span className="text-[11px] text-gray-400">
-                              {k === "spend" ? "in this range" : "—"}
+                              {k === "spend" ? "in this range" : anyAge ? "" : "—"}
                             </span>
                           )}
                         </div>
