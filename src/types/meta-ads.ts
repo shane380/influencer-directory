@@ -322,8 +322,10 @@ export interface PromotableAd {
   instagramMediaId: string | null;
   pageId: string | null;
   instagramUserId: string | null;
-  /** Partnership sponsor recovered from our own records; null for brand ads */
+  /** Partnership sponsor, as Meta reports it or from our own records; null for brand ads */
   partnershipSponsorId: string | null;
+  /** The sponsor's Facebook page, when Meta reports it on the source ad */
+  partnershipSponsorPageId: string | null;
   /** True when the ad is tagged as a partnership but we could not recover the sponsor */
   partnershipUnresolved: boolean;
   /**

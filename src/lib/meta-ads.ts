@@ -187,6 +187,7 @@ const FALLBACK_ADSET_BLUEPRINT: AdsetBlueprint = {
   bidConstraints: null,
   dailyBudget: null,
   destinationType: null,
+  adSetGoal: null,
   promotedObject: { pixel_id: "680666762114076", custom_event_type: "PURCHASE" },
   attributionSpec: [
     { event_type: "CLICK_THROUGH", window_days: 7 },
@@ -229,12 +230,26 @@ interface AdsetBlueprint {
   promotedObject: Record<string, any> | null;
   attributionSpec: any[] | null;
   targeting: Record<string, any>;
+  /**
+   * Customer lifecycle strategy ("Acquire new customers" and its exclusion
+   * lists), as Meta reports it; null when the ad set takes all audiences.
+   */
+  adSetGoal: Record<string, any> | null;
 }
 
 const ADSET_READ_FIELDS =
   "id,name,created_time,effective_status,optimization_goal,billing_event,bid_amount," +
   "daily_budget,destination_type,promoted_object,attribution_spec,targeting," +
-  "bid_strategy,bid_constraints";
+  "bid_strategy,bid_constraints,ad_set_goal";
+
+/** Meta reports each excluded audience several times over; send each once. */
+function cleanAdSetGoal(goal: any): Record<string, any> {
+  const out: Record<string, any> = { ...goal };
+  for (const key of ["existing_customers_exclusions", "engaged_audiences_exclusions"]) {
+    if (Array.isArray(out[key])) out[key] = Array.from(new Set(out[key].map(String)));
+  }
+  return out;
+}
 
 function toBlueprint(adset: any): AdsetBlueprint {
   const promoted = adset.promoted_object ? { ...adset.promoted_object } : null;
@@ -255,6 +270,7 @@ function toBlueprint(adset: any): AdsetBlueprint {
     promotedObject: promoted,
     attributionSpec: adset.attribution_spec || null,
     targeting: sanitizeTargeting(adset.targeting),
+    adSetGoal: adset.ad_set_goal?.type != null ? cleanAdSetGoal(adset.ad_set_goal) : null,
   };
 }
 
@@ -362,6 +378,28 @@ function describeBlueprint(bp: AdsetBlueprint): string[] {
   if (audiences || excluded) {
     lines.push(`${audiences} custom audience(s), ${excluded} excluded`);
   }
+  // Customer lifecycle strategy. Types per Meta's ad set reference:
+  // 0 all audiences, 2 excludes existing customers, 1 also excludes engaged.
+  if (bp.adSetGoal) {
+    const g = bp.adSetGoal;
+    const lists = (g.existing_customers_exclusions || []).length;
+    const days = Number(g.existing_customers_auto_exclusion_retention_days) || 0;
+    const detail = [
+      lists ? `${lists} customer list(s) excluded` : "",
+      days ? `buyers from the last ${days} days excluded` : "",
+    ].filter(Boolean);
+    const label =
+      g.type === 2
+        ? "Acquire new customers"
+        : g.type === 1
+          ? "Acquire new customers (also excludes engaged audiences)"
+          : g.type === 0
+            ? "Conversions from all audiences"
+            : `Lifecycle strategy type ${g.type}`;
+    lines.push(`Lifecycle: ${label}${detail.length ? ` — ${detail.join(", ")}` : ""}`);
+  } else {
+    lines.push("Lifecycle: conversions from all audiences");
+  }
   return lines;
 }
 
@@ -437,6 +475,7 @@ export async function createAdset(
   if (bp.promotedObject) params.promoted_object = bp.promotedObject;
   params.attribution_spec = buildAttributionSpec(bp, !!input.viewThrough);
   if (bp.destinationType) params.destination_type = bp.destinationType;
+  if (bp.adSetGoal) params.ad_set_goal = bp.adSetGoal;
 
   // Only ABO ad sets carry their own strategy; sending one under CBO is an error.
   if (!cbo && bp.bidStrategy) params.bid_strategy = bp.bidStrategy;
@@ -1081,7 +1120,8 @@ export async function getPromotableAd(adId: string): Promise<PromotableAd> {
       "id,name,adset_id,adset{name},campaign_id,campaign{name}," +
       "creative{id,effective_object_story_id,effective_instagram_media_id," +
       "instagram_user_id,object_story_spec,asset_feed_spec{ad_formats,link_urls},object_story_id," +
-      "link_url,url_tags,call_to_action,source_instagram_media_id}",
+      "link_url,url_tags,call_to_action,source_instagram_media_id," +
+      "instagram_branded_content,facebook_branded_content}",
   });
   const creative = ad.creative || {};
   const postId: string | null = creative.effective_object_story_id || null;
@@ -1117,7 +1157,14 @@ export async function getPromotableAd(adId: string): Promise<PromotableAd> {
     pageId,
     instagramUserId:
       creative.instagram_user_id || creative.object_story_spec?.instagram_user_id || null,
-    partnershipSponsorId: null,
+    // Meta reports the tag on some partnership ads (those built in Ads Manager
+    // on a creator's post) and not others; the route fills the gaps.
+    partnershipSponsorId: creative.instagram_branded_content?.sponsor_id
+      ? String(creative.instagram_branded_content.sponsor_id)
+      : null,
+    partnershipSponsorPageId: creative.facebook_branded_content?.sponsor_page_id
+      ? String(creative.facebook_branded_content.sponsor_page_id)
+      : null,
     partnershipUnresolved: false,
     creativeKind,
     keepsEngagement: creativeKind !== "customised" && !!postId,
@@ -1221,6 +1268,25 @@ function cleanLandingUrl(raw: string): string {
 }
 
 /**
+ * The partnership tag for a new creative. What Meta reported on the source
+ * wins — it is the exact pairing the original ran with; otherwise the sponsor
+ * comes from our own records and its page is looked up.
+ */
+async function partnershipParams(
+  source: PromotableAd,
+  recordedSponsorId?: string | null
+): Promise<Record<string, any>> {
+  const sponsorId = source.partnershipSponsorId || recordedSponsorId || null;
+  if (!sponsorId) return {};
+  const params: Record<string, any> = { instagram_branded_content: { sponsor_id: sponsorId } };
+  const sponsorPageId =
+    source.partnershipSponsorPageId ||
+    (source.instagramUserId ? await resolveSponsorPageId(source.instagramUserId, sponsorId) : null);
+  if (sponsorPageId) params.facebook_branded_content = { sponsor_page_id: sponsorPageId };
+  return params;
+}
+
+/**
  * Create a new ad in `adsetId` on the source ad's existing post. With
  * `validateOnly` nothing is created: the creative payload is validated, and
  * the ad payload is validated against the source creative instead.
@@ -1246,15 +1312,7 @@ export async function promoteAdToAdset(
     });
     const creativeParams = relinkedCreativeParams(full.creative || {}, landingUrl);
     creativeParams.name = `${name} — creative`;
-    if (input.partnershipSponsorId) {
-      creativeParams.instagram_branded_content = { sponsor_id: input.partnershipSponsorId };
-      const sponsorPageId = source.instagramUserId
-        ? await resolveSponsorPageId(source.instagramUserId, input.partnershipSponsorId)
-        : null;
-      if (sponsorPageId) {
-        creativeParams.facebook_branded_content = { sponsor_page_id: sponsorPageId };
-      }
-    }
+    Object.assign(creativeParams, await partnershipParams(source, input.partnershipSponsorId));
     if (opts.validateOnly) creativeParams.execution_options = ["validate_only"];
     const created = await graphPost(`${actId}/adcreatives`, creativeParams);
     const newCreativeId = opts.validateOnly ? source.creativeId : String(created.id);
@@ -1307,20 +1365,31 @@ export async function promoteAdToAdset(
     );
   }
 
+  // A partnership ad whose tag Meta reports is re-run on its own creative:
+  // Meta refuses a rebuilt one ("can't use this combination… for your partner
+  // identity"), and the original already holds the post and the tag.
+  if (source.partnershipSponsorId) {
+    const reuse: Record<string, any> = {
+      name,
+      adset_id: input.adsetId,
+      creative: { creative_id: source.creativeId },
+      status: input.status === "ACTIVE" ? "ACTIVE" : "PAUSED",
+    };
+    if (opts.validateOnly) reuse.execution_options = ["validate_only"];
+    const reused = await graphPost(`${actId}/ads`, reuse);
+    return {
+      adId: opts.validateOnly ? "" : String(reused.id),
+      creativeId: source.creativeId,
+      postId: source.postId,
+    };
+  }
+
   const creativeParams: Record<string, any> = {
     name: `${name} — creative`,
     object_story_id: source.postId,
   };
   if (source.instagramUserId) creativeParams.instagram_user_id = source.instagramUserId;
-  if (input.partnershipSponsorId) {
-    creativeParams.instagram_branded_content = { sponsor_id: input.partnershipSponsorId };
-    const sponsorPageId = source.instagramUserId
-      ? await resolveSponsorPageId(source.instagramUserId, input.partnershipSponsorId)
-      : null;
-    if (sponsorPageId) {
-      creativeParams.facebook_branded_content = { sponsor_page_id: sponsorPageId };
-    }
-  }
+  Object.assign(creativeParams, await partnershipParams(source, input.partnershipSponsorId));
   if (opts.validateOnly) creativeParams.execution_options = ["validate_only"];
 
   const creative = await graphPost(`${actId}/adcreatives`, creativeParams);

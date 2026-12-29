@@ -57,7 +57,7 @@ function readableUrl(url: string): string {
  */
 function blocker(src: SourceState, adsetId: string, includeFresh: boolean, relinked = false): string | null {
   if ("error" in src) return src.error;
-  if (src.ad.partnershipUnresolved) return "Partnership ad not published from here";
+  if (src.ad.partnershipUnresolved) return "Partnership tag can't be read from Meta";
   if (adsetId && src.ad.adsetId === adsetId) return "Already in that ad set";
   if (!src.ad.keepsEngagement && !includeFresh && !relinked) {
     return src.ad.postId ? CANT_KEEP : "No post to reuse";
