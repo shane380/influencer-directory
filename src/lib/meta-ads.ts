@@ -1175,24 +1175,29 @@ export async function getPromotableAd(adId: string): Promise<PromotableAd> {
   };
 }
 
+/** Enhancement features switched off on every rebuilt creative. */
+const ENHANCEMENT_FEATURES = ["adapt_to_placement", "description_automation", "inline_comment"];
+
 /**
  * Creative params for a twin of `creative` that sends people to `newUrl`.
  * Everything else is carried over as Meta reports it. Meta fixes a post's link
  * when the post is made, so this is always a NEW post: engagement starts over.
  */
-function relinkedCreativeParams(creative: any, newUrl: string): Record<string, any> {
+function rebuiltCreativeParams(creative: any, toUrl: string | null): Record<string, any> {
   const oldUrl = creativeLink(creative);
-  const swap = (link: unknown) => (!link || link === oldUrl ? newUrl : link);
+  // With no new page asked for, every link is written back as it was.
+  const newUrl = toUrl || oldUrl || "";
+  const swap = (link: unknown) => (toUrl && (!link || link === oldUrl) ? toUrl : link);
   const oss = JSON.parse(JSON.stringify(creative.object_story_spec || {}));
   const params: Record<string, any> = {};
 
   if (creative.asset_feed_spec) {
     const afs = JSON.parse(JSON.stringify(creative.asset_feed_spec));
     const links: any[] = afs.link_urls || [];
-    if (!links.length) throw new MetaApiError("This ad's creative has no link to change", null);
+    if (toUrl && !links.length) throw new MetaApiError("This ad's creative has no link to change", null);
     const hit = links.some((l) => l.website_url === oldUrl);
     links.forEach((l, i) => {
-      if (hit ? l.website_url === oldUrl : i === 0) {
+      if (toUrl && (hit ? l.website_url === oldUrl : i === 0)) {
         l.website_url = newUrl;
         // A display link written for the old page would now mislead.
         delete l.display_url;
@@ -1242,13 +1247,17 @@ function relinkedCreativeParams(creative: any, newUrl: string): Record<string, a
   }
 
   if (creative.url_tags) params.url_tags = creative.url_tags;
-  if (creative.degrees_of_freedom_spec) {
-    // Older ads still report the bundled "standard enhancements" switch, which
-    // Meta no longer accepts on a new creative; the per-feature ones carry over.
-    const dof = JSON.parse(JSON.stringify(creative.degrees_of_freedom_spec));
-    delete dof.creative_features_spec?.standard_enhancements;
-    params.degrees_of_freedom_spec = dof;
+  // Creative enhancements are never wanted here: every feature the source had
+  // (even switched on) and the usual ones are turned off. The bundled
+  // "standard enhancements" switch is left out — Meta rejects it outright.
+  const features: Record<string, { enroll_status: "OPT_OUT" }> = {};
+  for (const key of [
+    ...ENHANCEMENT_FEATURES,
+    ...Object.keys(creative.degrees_of_freedom_spec?.creative_features_spec || {}),
+  ]) {
+    if (key !== "standard_enhancements") features[key] = { enroll_status: "OPT_OUT" };
   }
+  params.degrees_of_freedom_spec = { creative_features_spec: features };
   return params;
 }
 
@@ -1304,13 +1313,17 @@ export async function promoteAdToAdset(
   // A different landing page means a new creative, whichever way the ad would
   // otherwise have been scaled — the link is part of the post.
   const landingUrl = input.landingUrl ? cleanLandingUrl(input.landingUrl) : null;
-  if (landingUrl && landingUrl !== source.landingUrl) {
+  const relink = !!landingUrl && landingUrl !== source.landingUrl;
+  // A fresh copy is rebuilt the same way rather than through Meta's copy
+  // endpoint, which carries creative enhancements over (and fails outright on
+  // older ads that had the retired "standard enhancements" switch on).
+  if (relink || input.mode === "copy") {
     const full = await graphGet(input.adId, {
       fields:
         "creative{object_story_spec,asset_feed_spec,url_tags,link_url,degrees_of_freedom_spec," +
         "call_to_action,source_instagram_media_id,actor_id,instagram_user_id}",
     });
-    const creativeParams = relinkedCreativeParams(full.creative || {}, landingUrl);
+    const creativeParams = rebuiltCreativeParams(full.creative || {}, relink ? landingUrl : null);
     creativeParams.name = `${name} — creative`;
     Object.assign(creativeParams, await partnershipParams(source, input.partnershipSponsorId));
     if (opts.validateOnly) creativeParams.execution_options = ["validate_only"];
@@ -1326,30 +1339,6 @@ export async function promoteAdToAdset(
     if (opts.validateOnly) relinkedAd.execution_options = ["validate_only"];
     const made = await graphPost(`${actId}/ads`, relinkedAd);
     return { adId: opts.validateOnly ? "" : String(made.id), creativeId: newCreativeId, postId: "" };
-  }
-
-  // Fresh duplicate: Meta's copy endpoint re-creates the creative (and even
-  // re-uploads the videos), so the copy is a faithful new ad on a new post.
-  if (input.mode === "copy") {
-    const params: Record<string, any> = {
-      adset_id: input.adsetId,
-      status_option: input.status === "ACTIVE" ? "ACTIVE" : "PAUSED",
-      rename_options:
-        name === source.adName
-          ? { rename_strategy: "NO_RENAME" }
-          : { rename_strategy: "ONLY_TOP_LEVEL_RENAME", rename_suffix: "" },
-    };
-    if (opts.validateOnly) {
-      // The copy endpoint has no validate_only; validating the ad set read is
-      // the most we can do without creating anything.
-      await graphGet(input.adsetId, { fields: "id" });
-      return { adId: "", creativeId: source.creativeId, postId: source.postId || "" };
-    }
-    const copied = await graphPost(`${input.adId}/copies`, params);
-    const newId = String(copied.copied_ad_id || copied.ad_object_ids?.[0]?.copied_id || "");
-    if (!newId) throw new MetaApiError("Meta copied the ad but returned no id", null);
-    if (name !== source.adName) await graphPost(newId, { name });
-    return { adId: newId, creativeId: "", postId: "" };
   }
 
   if (!source.postId) {
@@ -1432,9 +1421,10 @@ function buildCreativeParams(
     name: `${draft.adName} — creative`,
     url_tags: draft.copy.urlTags || undefined,
     // Opt out of Advantage+ creative enhancements (per-feature since v22).
+    // The bundled standard_enhancements switch must not be sent: Meta now
+    // rejects it, which used to throw away this whole block on the retry.
     degrees_of_freedom_spec: {
       creative_features_spec: {
-        standard_enhancements: { enroll_status: "OPT_OUT" },
         adapt_to_placement: { enroll_status: "OPT_OUT" },
         description_automation: { enroll_status: "OPT_OUT" },
         inline_comment: { enroll_status: "OPT_OUT" },
