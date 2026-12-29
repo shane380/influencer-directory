@@ -95,7 +95,7 @@ const fmtLong = new Intl.DateTimeFormat("en-US", {
 const fmtMonth = new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
 
 // "Nov 1 – Nov 19, 2026"; the first year is spelled out only when it differs.
-function formatSpan(start: string, end: string): string {
+export function formatSpan(start: string, end: string): string {
   if (!DAY_RE.test(start) || !DAY_RE.test(end)) return `${start} – ${end}`;
   if (start === end) return fmtLong.format(parseDay(end));
   const sameYear = start.slice(0, 4) === end.slice(0, 4);

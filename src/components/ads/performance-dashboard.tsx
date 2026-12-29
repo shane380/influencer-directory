@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Search, ChevronDown, ChevronRight, ChevronLeft, Play, Images, TrendingUp, X, ExternalLink, CheckCircle2 } from "lucide-react";
-import { DateRangePicker, type ResolvedRange, resolveRange } from "@/components/partnerships/date-range-picker";
+import { DateRangePicker, type ResolvedRange, formatSpan, resolveRange } from "@/components/partnerships/date-range-picker";
+import { CampaignPicker, type OtherCampaign } from "./campaign-picker";
 import { ScaleToCboDialog, type ScaleTarget } from "./scale-to-cbo-dialog";
 import {
   type PerfAd,
@@ -530,6 +531,7 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
     ads: PerfAd[];
     campaigns: string[];
     creators: string[];
+    range: { start: string; end: string };
     previous: { start: string; end: string };
     data_since: string | null;
     comparison_complete: boolean;
@@ -556,6 +558,33 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
   // New ad tests board: narrow to one campaign / ad set to read one test at a time.
   const [testCampaign, setTestCampaign] = useState("All campaigns");
   const [testAdset, setTestAdset] = useState("All ad sets");
+  // Every campaign the sync knows, so ones that have stopped spending can still
+  // be picked. Loaded once; a failure just leaves the picker with the live list.
+  const [allCampaigns, setAllCampaigns] = useState<{ name: string; ads: number; partnership_ads: number }[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/ads/campaigns")
+      .then((r) => (r.ok ? r.json() : { campaigns: [] }))
+      .then((d) => { if (!cancelled) setAllCampaigns(d.campaigns || []); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+  // Set when picking a switched-off campaign moved the date range, so the move
+  // is explained on screen and can be undone in one click.
+  const [jump, setJump] = useState<{ campaign: string; back: ResolvedRange; backWindow: LaunchWindow } | null>(null);
+  const [jumpBusy, setJumpBusy] = useState(false);
+  const [jumpError, setJumpError] = useState<string | null>(null);
+  // Changing the dates reloads the page body, which drops the scroll position.
+  // When the change came from inside the tests board, bring the board back.
+  const testsRef = useRef<HTMLElement>(null);
+  const returnToTests = useRef(false);
+  useEffect(() => {
+    if (loading || !returnToTests.current) return;
+    returnToTests.current = false;
+    testsRef.current?.scrollIntoView({ block: "start" });
+  }, [loading]);
+  // A date change made by hand supersedes any jump.
+  const changeRange = (r: ResolvedRange) => { setRange(r); setPage(0); setJump(null); setJumpError(null); };
   // Free-text match on the ad set name: tests of one idea are spread across
   // many ad sets that share a phrase in the title ("between hours", "study").
   const [testAdsetQuery, setTestAdsetQuery] = useState("");
@@ -705,12 +734,75 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
   );
   // A campaign picked under one date range or age cut may not exist under the
   // next; fall back to "all" rather than leave the board silently empty.
+  // Only judged once the loaded data is for the range on screen: a jump to a
+  // switched-off campaign sets the campaign and the range together, and the
+  // campaign is not in the old data.
+  const dataIsCurrent = !!data && data.range.start === range.start && data.range.end === range.end;
   useEffect(() => {
-    if (testCampaign !== "All campaigns" && !testCampaigns.includes(testCampaign)) {
+    if (dataIsCurrent && testCampaign !== "All campaigns" && !testCampaigns.includes(testCampaign)) {
       setTestCampaign("All campaigns");
       setTestAdset("All ad sets");
     }
-  }, [testCampaigns, testCampaign]);
+  }, [dataIsCurrent, testCampaigns, testCampaign]);
+
+  // Campaigns the board is not showing: running in the range but with no ad
+  // young enough for the age cut, or not running in the range at all.
+  const otherCampaigns = useMemo<OtherCampaign[]>(() => {
+    const showing = new Set(testCampaigns);
+    const inRange = new Set(scoped.map((a) => a.campaign).filter(Boolean) as string[]);
+    const out: OtherCampaign[] = [];
+    for (const c of inRange) if (!showing.has(c)) out.push({ name: c, hint: "older ads only" });
+    for (const c of allCampaigns) {
+      if (showing.has(c.name) || inRange.has(c.name)) continue;
+      const n = tab === "wl" ? c.partnership_ads : c.ads;
+      if (n === 0) continue;
+      out.push({ name: c.name, hint: `not running · ${n} ad${n === 1 ? "" : "s"}` });
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }, [testCampaigns, scoped, allCampaigns, tab]);
+
+  async function pickTestCampaign(name: string) {
+    setJumpError(null);
+    setTestAdset("All ad sets");
+    if (name === "All campaigns" || testCampaigns.includes(name)) {
+      setTestCampaign(name);
+      return;
+    }
+    // Running in this range, just hidden by the age cut: lift the cut.
+    if (scoped.some((a) => a.campaign === name)) {
+      setLaunchWindow("all");
+      setTestCampaign(name);
+      return;
+    }
+    // Not running in this range: move the dates to when it last spent.
+    setJumpBusy(true);
+    try {
+      const r = await fetch(`/api/ads/campaigns?name=${encodeURIComponent(name)}`);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "Couldn't look up that campaign");
+      if (!d.last) {
+        setJumpError(
+          `No spend is stored for “${name}”${data?.data_since ? ` (history starts ${data.data_since})` : ""}.`,
+        );
+        return;
+      }
+      // Its final 90 days at most: long enough to judge an ad, short enough to load quickly.
+      const cap = new Date(`${d.last}T00:00:00Z`);
+      cap.setUTCDate(cap.getUTCDate() - 89);
+      const capDay = cap.toISOString().slice(0, 10);
+      const start = d.first && d.first > capDay ? d.first : capDay;
+      setJump({ campaign: name, back: jump?.back ?? range, backWindow: jump?.backWindow ?? launchWindow });
+      returnToTests.current = true;
+      setRange({ start, end: d.last, preset: "custom" });
+      setPage(0);
+      setLaunchWindow("all");
+      setTestCampaign(name);
+    } catch (e) {
+      setJumpError(e instanceof Error ? e.message : "Couldn't look up that campaign");
+    } finally {
+      setJumpBusy(false);
+    }
+  }
 
   const anyAge = launchWindow === "all";
   // Ad age is counted back from the END of the selected range, not from today.
@@ -808,7 +900,7 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <DateRangePicker value={range} onChange={(r) => { setRange(r); setPage(0); }} />
+          <DateRangePicker value={range} onChange={changeRange} />
           {data && (
             <span className="text-xs text-gray-400 whitespace-nowrap">
               vs {data.previous.start} – {data.previous.end}
@@ -1073,7 +1165,7 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
           )}
 
           {/* ── New ad tests ──────────────────────────────────────────── */}
-          <section className="mb-8">
+          <section ref={testsRef} className="mb-8 scroll-mt-4">
             <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
               <div>
                 <h2 className="text-base font-semibold text-gray-900">
@@ -1098,7 +1190,7 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                 />
                 {/* The same range as the page header, repeated here because this is
                     where ads get picked and the header is scrolled out of view. */}
-                <DateRangePicker value={range} onChange={(r) => { setRange(r); setPage(0); }} />
+                <DateRangePicker value={range} onChange={(r) => { returnToTests.current = true; changeRange(r); }} />
                 <div className="flex items-center gap-1.5">
                   <span className="text-[12px] text-gray-500">Launched</span>
                   <SegmentedControl
@@ -1115,21 +1207,38 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
               </div>
             </div>
 
-            {tests.ads.length > 0 && (
-              <div className="flex items-center gap-2 flex-wrap mb-3">
-                <select
-                  value={testCampaign}
-                  onChange={(e) => {
-                    setTestCampaign(e.target.value);
+            {jump && jump.campaign === testCampaign && (
+              <p className="text-[12px] text-gray-600 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2 mb-3">
+                This campaign isn&apos;t running now, so the dates moved to{" "}
+                <span className="font-medium text-gray-900">{formatSpan(range.start, range.end)}</span>, the last
+                stretch it spent. The whole page is showing that period.
+                <button
+                  onClick={() => {
+                    returnToTests.current = true;
+                    setRange(jump.back);
+                    setLaunchWindow(jump.backWindow);
+                    setTestCampaign("All campaigns");
                     setTestAdset("All ad sets");
+                    setPage(0);
+                    setJump(null);
                   }}
-                  className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-[13px] bg-white max-w-[320px] truncate"
+                  className="ml-2 text-gray-900 underline underline-offset-2"
                 >
-                  <option>All campaigns</option>
-                  {testCampaigns.map((c) => (
-                    <option key={c}>{c}</option>
-                  ))}
-                </select>
+                  Go back
+                </button>
+              </p>
+            )}
+            {jumpError && <p className="text-[12px] text-amber-700 mb-3">{jumpError}</p>}
+
+            {(tests.ads.length > 0 || otherCampaigns.length > 0) && (
+              <div className="flex items-center gap-2 flex-wrap mb-3">
+                <CampaignPicker
+                  value={testCampaign}
+                  shown={testCampaigns}
+                  others={otherCampaigns}
+                  busy={jumpBusy}
+                  onPick={pickTestCampaign}
+                />
                 <div className="relative">
                   <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-gray-400" />
                   <input
