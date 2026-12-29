@@ -662,17 +662,6 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
 
   const topAds = useMemo(() => rankBy(scoped, sort, 4), [scoped, sort]);
 
-  const leaders = useMemo(() => {
-    const keys: SortKey[] = ["spend", "ctr", "roas"];
-    const titles = { spend: "Top spending", ctr: "Best link CTR", roas: "Best ROAS" };
-    return keys
-      .map((k) => {
-        const best = rankBy(scoped, k, 1)[0];
-        return best ? { key: k, title: titles[k], ad: best } : null;
-      })
-      .filter(Boolean) as { key: SortKey; title: string; ad: PerfAd }[];
-  }, [scoped]);
-
   const compare = useMemo(() => {
     const inRange = allAds.filter((a) => a.in_range);
     const totalSpend = inRange.reduce((s, a) => s + a.spend, 0);
@@ -943,34 +932,6 @@ export function PerformanceDashboard({ canScale = false }: { canScale?: boolean 
                 </div>
               ))}
             </div>
-          )}
-
-          {/* ── Leaders ───────────────────────────────────────────────── */}
-          {tab === "all" && leaders.length > 0 && (
-            <section className="mb-8">
-              <h2 className="text-base font-semibold text-gray-900">Leaders</h2>
-              <p className="text-xs text-gray-500 mt-0.5 mb-3">The single best ad on each measure.</p>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {leaders.map((l) => (
-                  <div key={l.key} className="bg-white border border-gray-200 rounded-lg p-4 flex gap-4">
-                    <Thumb ad={l.ad} className="w-14 h-[70px] rounded-md" />
-                    <div className="min-w-0">
-                      <Label>{l.title}</Label>
-                      <div className="flex items-baseline gap-2 mt-0.5">
-                        <span className="text-xl font-semibold text-gray-900 tabular-nums">
-                          {formatMetric(l.key, l.ad[l.key])}
-                        </span>
-                        <Delta metric={l.key} current={l.ad[l.key]} prev={l.ad.prev?.[l.key] ?? null} show={showDeltas} />
-                      </div>
-                      <p className="text-xs text-gray-600 truncate mt-1">{l.ad.name || "Untitled ad"}</p>
-                      <p className="text-[11px] text-gray-400 truncate">
-                        {l.ad.handle ? `@${l.ad.handle} · ` : ""}{l.ad.campaign || "—"}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
           )}
 
           {/* ── Top performing ────────────────────────────────────────── */}
