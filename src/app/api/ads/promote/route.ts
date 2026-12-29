@@ -10,6 +10,8 @@ import type { PromotableAd } from "@/types/meta-ads";
  * draft we published, and flag the ones we can't resolve.
  */
 async function withPartnership(ad: PromotableAd): Promise<PromotableAd> {
+  // Ads built in Ads Manager on a creator's post carry the tag on Meta itself.
+  if (ad.partnershipSponsorId) return ad;
   const supabase = getAdminClient();
   const { data: draft } = await (supabase.from("ad_drafts") as any)
     .select("partnership_sponsor_id")
@@ -65,7 +67,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error:
-            "This is a partnership ad we didn't publish, so the creator sponsor can't be re-attached here — duplicate it in Ads Manager with the existing post.",
+            "Meta doesn't report this partnership ad's creator tag and we have no record of it, so it can't be re-attached here — duplicate it in Ads Manager with the existing post.",
         },
         { status: 409 }
       );
