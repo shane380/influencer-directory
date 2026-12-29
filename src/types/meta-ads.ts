@@ -356,8 +356,9 @@ export interface PromoteAdRequest {
   status: "ACTIVE" | "PAUSED";
   /**
    * "post" (default) re-runs the ad on its existing post, keeping engagement —
-   * only legal when keepsEngagement. "copy" makes a fresh duplicate via Meta's
-   * copy endpoint: same media, new post, engagement starts at zero.
+   * only legal when keepsEngagement. "copy" rebuilds the creative from the
+   * source's own with creative enhancements off: same media, new post,
+   * engagement starts at zero.
    */
   mode?: "post" | "copy";
   /**
