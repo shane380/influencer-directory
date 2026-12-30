@@ -48,6 +48,9 @@ export function NewAdsetDialog({ campaignId, campaignName, onCancel, onCreated }
   // Off by default even when the source has it: the account standard is
   // 7-day click + 1-day engaged view, and this can't be changed afterwards.
   const [viewThrough, setViewThrough] = useState(false);
+  // On by default whatever the source does; falls back to off only when the
+  // account has no customer lists to exclude.
+  const [newCustomersOnly, setNewCustomersOnly] = useState(true);
 
   const loadTemplate = useCallback(
     async (source?: string) => {
@@ -68,6 +71,7 @@ export function NewAdsetDialog({ campaignId, campaignName, onCancel, onCreated }
         setExtraCountries(t.countries.filter((c) => !known.includes(c)).join(", "));
         setBid(centsToDollars(t.bidAmount));
         setBudget(centsToDollars(t.dailyBudget));
+        if (!t.newCustomers.available) setNewCustomersOnly(false);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to read the campaign");
       } finally {
@@ -114,6 +118,7 @@ export function NewAdsetDialog({ campaignId, campaignName, onCancel, onCreated }
           bidAmount: template.requiresBidAmount ? dollarsToCents(bid) : null,
           dailyBudget: needsBudget ? dollarsToCents(budget) : null,
           viewThrough,
+          newCustomersOnly: newCustomersOnly && template.newCustomers.available,
           status,
         }),
       });
@@ -284,6 +289,43 @@ export function NewAdsetDialog({ campaignId, campaignName, onCancel, onCreated }
                     <span className="text-amber-700"> — the source ad set has this on</span>
                   )}
                   . Meta won&apos;t let attribution change after the ad set exists.
+                </span>
+              </label>
+            </div>
+
+            <div className="border border-gray-200 rounded-lg px-3 py-2.5">
+              <p className="text-[10px] uppercase tracking-wide text-gray-400 mb-1">
+                Customer lifecycle
+              </p>
+              <p className="text-[12.5px] text-gray-800">
+                {newCustomersOnly && template.newCustomers.available
+                  ? "Acquire new customers"
+                  : "Conversions from all audiences"}
+              </p>
+              <label className="mt-1.5 flex items-start gap-2 text-[12px] text-gray-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newCustomersOnly && template.newCustomers.available}
+                  disabled={!template.newCustomers.available}
+                  onChange={(e) => setNewCustomersOnly(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 accent-gray-900"
+                />
+                <span>
+                  New customers only
+                  {template.newCustomers.available ? (
+                    <>
+                      {template.newCustomers.detail ? ` — ${template.newCustomers.detail}` : ""}
+                      {template.newCustomers.listsFrom
+                        ? `, lists taken from ${template.newCustomers.listsFrom}`
+                        : ""}
+                      .
+                    </>
+                  ) : (
+                    <span className="text-amber-700">
+                      {" "}
+                      — not available: no ad set in this account has customer lists to exclude.
+                    </span>
+                  )}
                 </span>
               </label>
             </div>
