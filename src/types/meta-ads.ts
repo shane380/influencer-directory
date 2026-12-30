@@ -55,6 +55,19 @@ export interface AdsetTemplate {
    * carry it silently and Meta won't let it be changed after creation.
    */
   attribution: { clickDays: number; engagedViewDays: number | null; sourceHasViewThrough: boolean };
+  /**
+   * "Acquire new customers" for the new ad set. On by default; `available`
+   * is false when no ad set in the account has the customer lists it needs.
+   */
+  newCustomers: {
+    available: boolean;
+    /** True when the source ad set itself already acquires new customers */
+    onSource: boolean;
+    /** Ad set whose customer lists are used when the source has none */
+    listsFrom: string | null;
+    /** e.g. "10 customer lists excluded" */
+    detail: string;
+  };
   /** Plain-English lines describing what gets copied verbatim */
   inherited: string[];
 }
@@ -69,6 +82,11 @@ export interface CreateAdsetRequest {
   dailyBudget?: number | null;
   /** Also count 1-day view-through conversions. Default false (account standard). */
   viewThrough?: boolean;
+  /**
+   * Acquire new customers only (excludes existing customers). Default true;
+   * false takes conversions from all audiences even if the source excludes them.
+   */
+  newCustomersOnly?: boolean;
   status: "ACTIVE" | "PAUSED";
 }
 

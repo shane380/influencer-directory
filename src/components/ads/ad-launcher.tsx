@@ -630,6 +630,8 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
   const [splitSize, setSplitSize] = useState(0);
   /** Name stem for the split ad sets; "" = derived from the selected ad set. */
   const [splitBaseName, setSplitBaseName] = useState("");
+  /** New ad sets made on publish acquire new customers only unless switched off. */
+  const [splitNewCustomers, setSplitNewCustomers] = useState(true);
   // Seconds between ads on publish. A big batch back to back trips Meta's
   // per-account API-call limit (each video is uploaded, polled, then built).
   const [publishGap, setPublishGap] = useState(60);
@@ -1461,6 +1463,7 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
           countries: template.countries,
           bidAmount: template.requiresBidAmount ? template.bidAmount : null,
           dailyBudget: template.campaignBudgetOptimization ? null : template.dailyBudget,
+          newCustomersOnly: splitNewCustomers,
           status: publishLive ? "ACTIVE" : "PAUSED",
         }),
       });
@@ -1669,7 +1672,7 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
     }
 
     setPublishing(false);
-  }, [ads, adset, burnIn, campaign, defaults, isAdmin, publishGap, publishLive, publishing, splitFirstNumber, splitSizes, splitStem, splitting, splitSize, updateAd, validateAd]);
+  }, [ads, adset, burnIn, campaign, defaults, isAdmin, publishGap, publishLive, publishing, splitFirstNumber, splitNewCustomers, splitSizes, splitStem, splitting, splitSize, updateAd, validateAd]);
 
   const savePreset = useCallback(() => {
     if (!selected) return;
@@ -3028,7 +3031,8 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
                         <>
                           <br />
                           {names.length > 1 ? `${names[0]}–${last}` : names[0]}, each a copy of{" "}
-                          {adset.name}&apos;s settings
+                          {adset.name}&apos;s settings ·{" "}
+                          {splitNewCustomers ? "new customers only" : "all audiences"}
                         </>
                       );
                     })()}
@@ -3090,6 +3094,21 @@ export function AdLauncher({ isAdmin }: { isAdmin: boolean }) {
                         className="w-48 border border-gray-300 rounded-md px-2 py-1 text-[12px]"
                       />
                     )}
+                  </label>
+                )}
+                {!allDone && isAdmin && splitting && (
+                  <label
+                    className="flex items-center gap-1.5 text-[12px] text-gray-500 cursor-pointer"
+                    title="Customer lifecycle for the new ad sets. On: acquire new customers (existing customers excluded). Off: conversions from all audiences."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={splitNewCustomers}
+                      onChange={(e) => setSplitNewCustomers(e.target.checked)}
+                      disabled={publishing}
+                      className="h-3.5 w-3.5 accent-gray-900"
+                    />
+                    New customers only
                   </label>
                 )}
                 {!allDone && isAdmin && (

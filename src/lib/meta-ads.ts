@@ -378,29 +378,56 @@ function describeBlueprint(bp: AdsetBlueprint): string[] {
   if (audiences || excluded) {
     lines.push(`${audiences} custom audience(s), ${excluded} excluded`);
   }
-  // Customer lifecycle strategy. Types per Meta's ad set reference:
-  // 0 all audiences, 2 excludes existing customers, 1 also excludes engaged.
-  if (bp.adSetGoal) {
-    const g = bp.adSetGoal;
-    const lists = (g.existing_customers_exclusions || []).length;
-    const days = Number(g.existing_customers_auto_exclusion_retention_days) || 0;
-    const detail = [
-      lists ? `${lists} customer list(s) excluded` : "",
-      days ? `buyers from the last ${days} days excluded` : "",
-    ].filter(Boolean);
-    const label =
-      g.type === 2
-        ? "Acquire new customers"
-        : g.type === 1
-          ? "Acquire new customers (also excludes engaged audiences)"
-          : g.type === 0
-            ? "Conversions from all audiences"
-            : `Lifecycle strategy type ${g.type}`;
-    lines.push(`Lifecycle: ${label}${detail.length ? ` — ${detail.join(", ")}` : ""}`);
-  } else {
-    lines.push("Lifecycle: conversions from all audiences");
-  }
   return lines;
+}
+
+/** Lifecycle types that exclude existing customers (1 also excludes engaged audiences). */
+const acquiresNew = (goal: any) => goal?.type === 2 || goal?.type === 1;
+
+/**
+ * The "Acquire new customers" setting for a new ad set. Meta refuses it
+ * without customer lists, so when the source ad set takes all audiences the
+ * lists come from the newest ad set that has them: same campaign first, then
+ * anywhere in the account.
+ */
+async function resolveNewCustomerGoal(
+  bp: AdsetBlueprint,
+  adsets: any[]
+): Promise<{ goal: Record<string, any>; listsFrom: string | null } | null> {
+  if (acquiresNew(bp.adSetGoal)) return { goal: bp.adSetGoal!, listsFrom: null };
+  const hasLists = (a: any) =>
+    acquiresNew(a.ad_set_goal) && (a.ad_set_goal.existing_customers_exclusions || []).length > 0;
+  let donor = adsets.find(hasLists);
+  if (!donor) {
+    const { actId } = getEnv();
+    const list = await graphGet(`${actId}/adsets`, {
+      fields: "id,name,created_time,ad_set_goal",
+      effective_status: JSON.stringify(["ACTIVE"]),
+      limit: "100",
+    });
+    donor = (list.data || [])
+      .filter(hasLists)
+      .sort((a: any, b: any) =>
+        String(b.created_time || "").localeCompare(String(a.created_time || ""))
+      )[0];
+  }
+  if (!donor) return null;
+  return {
+    goal: { ...cleanAdSetGoal(donor.ad_set_goal), type: 2 },
+    listsFrom: donor.name || String(donor.id),
+  };
+}
+
+function describeNewCustomerGoal(goal: Record<string, any>): string {
+  const lists = (goal.existing_customers_exclusions || []).length;
+  const days = Number(goal.existing_customers_auto_exclusion_retention_days) || 0;
+  return [
+    lists ? `${lists} customer list${lists === 1 ? "" : "s"} excluded` : "",
+    days ? `buyers from the last ${days} days excluded` : "",
+    goal.type === 1 ? "engaged audiences excluded" : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
 }
 
 /** Everything the "New ad set" dialog needs to prefill itself. */
@@ -414,6 +441,7 @@ export async function getAdsetTemplate(
   const cbo = Boolean(campaign.daily_budget || campaign.lifetime_budget);
   const bidStrategy = effectiveBidStrategy(campaign, bp);
   const requiresBidAmount = Boolean(bidStrategy && BID_AMOUNT_STRATEGIES.includes(bidStrategy));
+  const newCustomers = await resolveNewCustomerGoal(bp, adsets);
 
   return {
     campaignId: String(campaign.id),
@@ -430,6 +458,12 @@ export async function getAdsetTemplate(
     bidAmount: requiresBidAmount ? bp.bidAmount : null,
     dailyBudget: cbo ? null : bp.dailyBudget,
     attribution: summarizeAttribution(bp),
+    newCustomers: {
+      available: !!newCustomers,
+      onSource: acquiresNew(bp.adSetGoal),
+      listsFrom: newCustomers?.listsFrom || null,
+      detail: newCustomers ? describeNewCustomerGoal(newCustomers.goal) : "",
+    },
     inherited: describeBlueprint(bp),
   };
 }
@@ -449,7 +483,10 @@ export async function createAdset(
   const countries = (input.countries || []).map((c) => c.trim().toUpperCase()).filter(Boolean);
   if (!countries.length) throw new MetaApiError("Pick at least one country", null);
 
-  const { campaign, source } = await loadCampaignAndSource(input.campaignId, input.sourceAdsetId);
+  const { campaign, adsets, source } = await loadCampaignAndSource(
+    input.campaignId,
+    input.sourceAdsetId
+  );
   const bp = source ? toBlueprint(source) : FALLBACK_ADSET_BLUEPRINT;
 
   const cbo = Boolean(campaign.daily_budget || campaign.lifetime_budget);
@@ -475,7 +512,18 @@ export async function createAdset(
   if (bp.promotedObject) params.promoted_object = bp.promotedObject;
   params.attribution_spec = buildAttributionSpec(bp, !!input.viewThrough);
   if (bp.destinationType) params.destination_type = bp.destinationType;
-  if (bp.adSetGoal) params.ad_set_goal = bp.adSetGoal;
+  // Customer lifecycle: new customers only unless the caller opts out, in
+  // which case nothing is sent and the ad set takes all audiences.
+  if (input.newCustomersOnly !== false) {
+    const newCustomers = await resolveNewCustomerGoal(bp, adsets);
+    if (!newCustomers) {
+      throw new MetaApiError(
+        "No ad set in this account acquires new customers yet, so there are no customer lists to copy — switch this ad set to all audiences, or set one up in Ads Manager first",
+        null
+      );
+    }
+    params.ad_set_goal = newCustomers.goal;
+  }
 
   // Only ABO ad sets carry their own strategy; sending one under CBO is an error.
   if (!cbo && bp.bidStrategy) params.bid_strategy = bp.bidStrategy;

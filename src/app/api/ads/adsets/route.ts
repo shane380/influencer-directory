@@ -29,7 +29,7 @@ export async function GET(request: Request) {
 /**
  * POST /api/ads/adsets — admin only; creates a real ad set on Meta.
  * Body: { campaignId, sourceAdsetId?, name, countries, bidAmount?,
- *         dailyBudget?, status }
+ *         dailyBudget?, viewThrough?, newCustomersOnly?, status }
  * Everything else is cloned server-side from the source ad set.
  */
 export async function POST(request: Request) {
@@ -53,6 +53,7 @@ export async function POST(request: Request) {
       bidAmount: typeof body.bidAmount === "number" ? body.bidAmount : null,
       dailyBudget: typeof body.dailyBudget === "number" ? body.dailyBudget : null,
       viewThrough: body.viewThrough === true,
+      newCustomersOnly: body.newCustomersOnly !== false,
       status: body.status === "ACTIVE" ? "ACTIVE" : "PAUSED",
     });
     console.log(`[ads/adsets] ${user.displayName} created ad set ${adset.id} (${adset.status})`);
